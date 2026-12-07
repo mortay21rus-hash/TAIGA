@@ -1,0 +1,325 @@
+diff --git a/components/download/public/common/taiga_public_transfer.h b/components/download/public/common/taiga_public_transfer.h
+new file mode 100644
+--- /dev/null
++++ b/components/download/public/common/taiga_public_transfer.h
+@@ -0,0 +1,15 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef COMPONENTS_DOWNLOAD_PUBLIC_COMMON_TAIGA_PUBLIC_TRANSFER_H_
++#define COMPONENTS_DOWNLOAD_PUBLIC_COMMON_TAIGA_PUBLIC_TRANSFER_H_
++
++namespace download {
++
++// User data on a new download eligible for an external public GET.
++inline constexpr char kTaigaPublicTransferKey[] = "taiga-public-transfer";
++
++}  // namespace download
++
++#endif  // COMPONENTS_DOWNLOAD_PUBLIC_COMMON_TAIGA_PUBLIC_TRANSFER_H_
+diff --git a/components/download/public/common/BUILD.gn b/components/download/public/common/BUILD.gn
+--- a/components/download/public/common/BUILD.gn
++++ b/components/download/public/common/BUILD.gn
+@@ -70,6 +70,7 @@
+     "simple_download_manager.h",
+     "simple_download_manager_coordinator.h",
+     "stream_handle_input_stream.h",
++    "taiga_public_transfer.h",
+     "url_download_handler_factory.h",
+     "url_download_request_handle.h",
+     "url_loader_factory_provider.h",
+diff --git a/components/download/public/common/download_create_info.h b/components/download/public/common/download_create_info.h
+--- a/components/download/public/common/download_create_info.h
++++ b/components/download/public/common/download_create_info.h
+@@ -170,6 +170,10 @@
+   // responses cannot be served by parallel range requests.
+   bool fetched_via_service_worker = false;
+ 
++  // The request carried session credentials that an external downloader cannot
++  // replay. Store only the decision, never credential values.
++  bool taiga_uses_session_credentials = false;
++
+   // True if the download needs to be obfuscated on disk. Such downloads cannot
+   // be served by parallel range requests.
+   bool needs_obfuscation = false;
+diff --git a/components/download/public/common/download_response_handler.h b/components/download/public/common/download_response_handler.h
+--- a/components/download/public/common/download_response_handler.h
++++ b/components/download/public/common/download_response_handler.h
+@@ -112,6 +112,7 @@
+   // Whether the response was served by a Service Worker. Captured in
+   // OnReceiveResponse so it is available when mapping the completion status.
+   bool fetched_via_service_worker_ = false;
++  bool taiga_explicit_credentials_;
+   std::optional<url::Origin> request_initiator_;
+   ::network::mojom::CredentialsMode credentials_mode_;
+   std::optional<net::IsolationInfo> isolation_info_;
+diff --git a/components/download/internal/common/download_response_handler.cc b/components/download/internal/common/download_response_handler.cc
+--- a/components/download/internal/common/download_response_handler.cc
++++ b/components/download/internal/common/download_response_handler.cc
+@@ -12,6 +12,7 @@
+ #include "components/download/public/common/download_url_parameters.h"
+ #include "components/download/public/common/download_utils.h"
+ #include "net/http/http_status_code.h"
++#include "net/http/http_request_headers.h"
+ #include "services/network/public/cpp/record_ontransfersizeupdate_utils.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/mojom/early_hints.mojom.h"
+@@ -19,6 +20,11 @@
+ namespace download {
+ 
+ namespace {
++
++bool HasExplicitSessionCredentials(const net::HttpRequestHeaders& headers) {
++  return headers.HasHeader(net::HttpRequestHeaders::kAuthorization) ||
++         headers.HasHeader(net::HttpRequestHeaders::kCookie);
++}
+ 
+ mojom::NetworkRequestStatus ConvertInterruptReasonToMojoNetworkRequestStatus(
+     DownloadInterruptReason reason) {
+@@ -89,6 +95,9 @@
+       request_origin_(request_origin),
+       download_source_(download_source),
+       has_strong_validators_(false),
++      taiga_explicit_credentials_(
++          HasExplicitSessionCredentials(resource_request->headers) ||
++          HasExplicitSessionCredentials(resource_request->cors_exempt_headers)),
+       credentials_mode_(resource_request->credentials_mode),
+       is_partial_request_(save_info_->offset > 0),
+       completed_(false),
+@@ -204,6 +213,9 @@
+   create_info->isolation_info = std::move(isolation_info_);
+   create_info->require_safety_checks = require_safety_checks_;
+   create_info->fetched_via_service_worker = head.was_fetched_via_service_worker;
++  create_info->taiga_uses_session_credentials =
++      taiga_explicit_credentials_ || head.did_use_server_http_auth ||
++      (head.ssl_info && head.ssl_info->client_cert_sent);
+ 
+   HandleResponseHeaders(head.headers.get(), create_info.get());
+   return create_info;
+diff --git a/content/browser/download/download_manager_impl.cc b/content/browser/download/download_manager_impl.cc
+--- a/content/browser/download/download_manager_impl.cc
++++ b/content/browser/download/download_manager_impl.cc
+@@ -41,6 +41,7 @@
+ #include "components/download/public/common/download_url_parameters.h"
+ #include "components/download/public/common/download_utils.h"
+ #include "components/download/public/common/input_stream.h"
++#include "components/download/public/common/taiga_public_transfer.h"
+ #include "components/download/public/common/url_download_handler_factory.h"
+ #include "content/browser/bad_message.h"
+ #include "content/browser/blob_storage/chrome_blob_storage_context.h"
+@@ -83,6 +84,7 @@
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/base/request_priority.h"
+ #include "net/base/upload_bytes_element_reader.h"
++#include "net/http/http_response_headers.h"
+ #include "services/metrics/public/cpp/ukm_source_id.h"
+ #include "services/network/public/cpp/cross_thread_pending_shared_url_loader_factory.h"
+ #include "services/network/public/cpp/features.h"
+@@ -102,6 +104,59 @@
+ 
+ namespace content {
+ namespace {
++
++// A native FDM handoff can replay only an ordinary URL without the browser
++// session. Leave downloads with ambiguous cache or request metadata in TAIGA.
++bool IsTaigaPublicTransfer(const download::DownloadCreateInfo& info) {
++  if (info.method != "GET" || info.offset != 0 || info.total_bytes <= 0 ||
++      info.result != download::DOWNLOAD_INTERRUPT_REASON_NONE ||
++      info.fetched_via_service_worker || info.taiga_uses_session_credentials ||
++      info.url_chain.size() != 1) {
++    return false;
++  }
++  const GURL& url = info.url();
++  if (!url.SchemeIsHTTPOrHTTPS() || url.has_username() || url.has_password() ||
++      url.has_query() || url.has_ref()) {
++    return false;
++  }
++  for (const auto& header : info.request_headers) {
++    const auto& name = header.first;
++    if (base::EqualsCaseInsensitiveASCII(name, "Authorization") ||
++        base::EqualsCaseInsensitiveASCII(name, "Cookie") ||
++        base::EqualsCaseInsensitiveASCII(name, "Range")) {
++      return false;
++    }
++  }
++  const net::HttpResponseHeaders* headers = info.response_headers.get();
++  if (!headers || headers->response_code() != 200 ||
++      headers->HasHeader("Set-Cookie") ||
++      headers->HasHeader("WWW-Authenticate") ||
++      headers->HasHeader("Authentication-Info")) {
++    return false;
++  }
++  size_t vary_iter = 0;
++  while (auto vary = headers->EnumerateHeader(&vary_iter, "Vary")) {
++    if (!base::EqualsCaseInsensitiveASCII(*vary, "Accept-Encoding")) {
++      return false;
++    }
++  }
++  bool public_response = false;
++  size_t cache_iter = 0;
++  while (auto directive =
++             headers->EnumerateHeader(&cache_iter, "Cache-Control")) {
++    auto name = base::TrimWhitespaceASCII(
++        directive->substr(0, directive->find('=')), base::TRIM_ALL);
++    if (base::EqualsCaseInsensitiveASCII(name, "private") ||
++        base::EqualsCaseInsensitiveASCII(name, "no-store") ||
++        base::EqualsCaseInsensitiveASCII(name, "no-cache")) {
++      return false;
++    }
++    if (base::EqualsCaseInsensitiveASCII(*directive, "public")) {
++      public_response = true;
++    }
++  }
++  return public_response;
++}
+ #if BUILDFLAG(IS_ANDROID)
+ // PDF MIME type.
+ constexpr char kPdfMimeType[] = "application/pdf";
+@@ -958,6 +1013,13 @@
+   DCHECK_CURRENTLY_ON(BrowserThread::UI);
+ 
+   download::DownloadItemImpl* download = CreateActiveItem(id, *info);
++  if (download && !browser_context_->IsOffTheRecord() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome") &&
++      IsTaigaPublicTransfer(*info)) {
++    download->SetUserData(download::kTaigaPublicTransferKey,
++                          std::make_unique<base::SupportsUserData::Data>());
++  }
+   if (delegate_ && info->save_info) {
+     info->needs_obfuscation = delegate_->ShouldObfuscateDownload(download);
+     info->save_info->needs_obfuscation = info->needs_obfuscation;
+diff --git a/chrome/browser/extensions/api/downloads/downloads_api.cc b/chrome/browser/extensions/api/downloads/downloads_api.cc
+--- a/chrome/browser/extensions/api/downloads/downloads_api.cc
++++ b/chrome/browser/extensions/api/downloads/downloads_api.cc
+@@ -14,6 +14,7 @@
+ #include <utility>
+ 
+ #include "base/check_is_test.h"
++#include "base/command_line.h"
+ #include "base/containers/flat_map.h"
+ #include "base/files/file_path.h"
+ #include "base/files/file_util.h"
+@@ -60,12 +61,16 @@
+ #include "components/download/public/common/download_interrupt_reasons.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/download/public/common/download_url_parameters.h"
++#include "components/download/public/common/taiga_public_transfer.h"
+ #include "components/safe_browsing/core/common/safe_browsing_prefs.h"
+ #include "components/web_modal/web_contents_modal_dialog_manager.h"
+ #include "content/public/browser/browser_thread.h"
++#include "content/public/browser/download_item_utils.h"
++#include "content/public/browser/download_manager.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_view_host.h"
+ #include "content/public/browser/render_widget_host_view.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "extensions/browser/event_router.h"
+ #include "extensions/browser/extension_function_dispatcher.h"
+@@ -73,14 +78,18 @@
+ #include "extensions/browser/install_prefs_helper.h"
+ #include "extensions/browser/warning_service.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "extensions/common/extension.h"
+ #include "extensions/common/extension_id.h"
+ #include "extensions/common/mojom/context_type.mojom.h"
+ #include "extensions/common/mojom/event_dispatcher.mojom-forward.h"
+ #include "extensions/common/permissions/permissions_data.h"
+ #include "net/base/filename_util.h"
+ #include "net/base/load_flags.h"
++#include "net/cookies/cookie_options.h"
++#include "net/cookies/cookie_partition_key_collection.h"
+ #include "net/http/http_util.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "ui/base/webui/web_ui_util.h"
+ #include "ui/gfx/image/image_skia.h"
+@@ -116,6 +125,8 @@
+ namespace {
+ 
+ namespace downloads = api::downloads;
++
++constexpr char kTaigaFdmExtensionId[] = "jlodlegnpjplclncjkgolcmdhjmlokna";
+ 
+ // Default icon size for getFileIcon() in pixels.
+ const int kDefaultIconSize = 32;
+@@ -2148,9 +2159,73 @@
+   // download_item->GetFileExternallyRemoved() should always return false for
+   // unfinished download.
+   base::DictValue json_item = DownloadItemToJSON(download_item, profile_);
+-  DispatchEvent(events::DOWNLOADS_ON_CREATED, downloads::OnCreated::kEventName,
+-                true, Event::WillDispatchCallback(),
+-                base::Value(json_item.Clone()));
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome")) {
++    // Keep the usual synchronous dispatch for every other consumer. Check the
++    // cookie store before FDM sees a public-looking download from this profile.
++    auto filter = base::BindRepeating(
++        [](BrowserContext*, mojom::ContextType, const Extension* extension,
++           const base::DictValue*, std::optional<base::ListValue>&,
++           mojom::EventFilteringInfoPtr&, bool*) {
++          return !extension || extension->id() != kTaigaFdmExtensionId;
++        });
++    DispatchEvent(events::DOWNLOADS_ON_CREATED, downloads::OnCreated::kEventName,
++                  true, std::move(filter), base::Value(json_item.Clone()));
++    auto* frame = content::DownloadItemUtils::GetRenderFrameHost(download_item);
++    BrowserContext* context = manager->GetBrowserContext();
++    if (download_item->GetUserData(download::kTaigaPublicTransferKey) &&
++        frame && frame->GetBrowserContext() == context &&
++        router->ExtensionHasEventListener(kTaigaFdmExtensionId,
++                                          downloads::OnCreated::kEventName)) {
++      frame->GetStoragePartition()->GetCookieManagerForBrowserProcess()
++          ->GetCookieList(
++              download_item->GetURL(), net::CookieOptions::MakeAllInclusive(),
++              net::CookiePartitionKeyCollection::ContainsAll(),
++              base::BindOnce(
++                  [](base::WeakPtr<BrowserContext> context,
++                     const std::string& guid, base::DictValue item_json,
++                     const std::vector<net::CookieWithAccessResult>& cookies,
++                     const std::vector<net::CookieWithAccessResult>&) {
++                    if (!context || context->ShutdownStarted() ||
++                        !cookies.empty()) {
++                      return;
++                    }
++                    auto* item =
++                        context->GetDownloadManager()->GetDownloadByGuid(guid);
++                    if (!item || item->GetState() != DownloadItem::IN_PROGRESS ||
++                        item->IsPaused()) {
++                      return;
++                    }
++                    EventRouter* event_router = EventRouter::Get(context.get());
++                    if (!event_router) {
++                      return;
++                    }
++                    base::ListValue args;
++                    args.Append(std::move(item_json));
++                    auto event = std::make_unique<Event>(
++                        events::DOWNLOADS_ON_CREATED,
++                        downloads::OnCreated::kEventName, std::move(args),
++                        context.get());
++                    event->will_dispatch_callback = base::BindRepeating(
++                        [](BrowserContext* expected, BrowserContext* receiver,
++                           mojom::ContextType, const Extension*,
++                           const base::DictValue*,
++                           std::optional<base::ListValue>&,
++                           mojom::EventFilteringInfoPtr&, bool*) {
++                          return expected == receiver;
++                        },
++                        context.get());
++                    event_router->DispatchEventToExtension(
++                        kTaigaFdmExtensionId, std::move(event));
++                  },
++                  context->GetWeakPtr(), download_item->GetGuid(),
++                  json_item.Clone()));
++    }
++  } else {
++    DispatchEvent(events::DOWNLOADS_ON_CREATED, downloads::OnCreated::kEventName,
++                  true, Event::WillDispatchCallback(),
++                  base::Value(json_item.Clone()));
++  }
+   if (!ExtensionDownloadsEventRouterData::Get(download_item) &&
+       (router->HasEventListener(downloads::OnChanged::kEventName) ||
+        router->HasEventListener(

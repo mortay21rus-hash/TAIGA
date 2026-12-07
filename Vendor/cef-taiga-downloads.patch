@@ -1,0 +1,179 @@
+diff --git a/include/cef_download_handler.h b/include/cef_download_handler.h
+index 069fcd4db..e93c6f66f 100644
+--- a/include/cef_download_handler.h
++++ b/include/cef_download_handler.h
+@@ -129,9 +129,10 @@ class CefDownloadHandler : public virtual CefBaseRefCounted {
+   /// This may be called multiple times before and after OnBeforeDownload().
+   /// Execute |callback| either asynchronously or in this method to cancel the
+   /// download if desired. Do not keep a reference to |download_item| outside of
+-  /// this method.
++  /// this method. |browser| may be null after its destruction when detached
++  /// downloads are enabled.
+   ///
+-  /*--cef()--*/
++  /*--cef(optional_param=browser)--*/
+   virtual void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
+                                  CefRefPtr<CefDownloadItem> download_item,
+                                  CefRefPtr<CefDownloadItemCallback> callback) {}
+diff --git a/libcef/browser/download_manager_delegate_impl.cc b/libcef/browser/download_manager_delegate_impl.cc
+index e5363cc46..6bd2d0240 100644
+--- a/libcef/browser/download_manager_delegate_impl.cc
++++ b/libcef/browser/download_manager_delegate_impl.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <tuple>
+ 
++#include "base/command_line.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
+@@ -33,6 +34,10 @@ using download::DownloadItem;
+ 
+ namespace {
+ 
++bool NeedsDownloadUpdates(DownloadItem* item) {
++  return item->GetState() == DownloadItem::IN_PROGRESS || item->CanResume();
++}
++
+ // Helper function to retrieve the CefDownloadHandler.
+ CefRefPtr<CefDownloadHandler> GetDownloadHandler(
+     CefRefPtr<CefBrowserHostBase> browser) {
+@@ -331,6 +336,12 @@ void CefDownloadManagerDelegateImpl::OnDownloadUpdated(DownloadItem* download) {
+   CefRefPtr<CefDownloadHandler> handler;
+   if (browser.get()) {
+     handler = GetDownloadHandler(browser);
++  } else if (auto it = detached_download_handlers_.find(download);
++             it != detached_download_handlers_.end()) {
++    handler = it->second;
++    if (!NeedsDownloadUpdates(download)) {
++      detached_download_handlers_.erase(it);
++    }
+   }
+ 
+   if (handler.get()) {
+@@ -347,6 +358,7 @@ void CefDownloadManagerDelegateImpl::OnDownloadUpdated(DownloadItem* download) {
+ 
+ void CefDownloadManagerDelegateImpl::OnDownloadDestroyed(DownloadItem* item) {
+   item->RemoveObserver(this);
++  detached_download_handlers_.erase(item);
+ 
+   CefBrowserHostBase* browser = nullptr;
+ 
+@@ -470,11 +482,16 @@ bool CefDownloadManagerDelegateImpl::DetermineDownloadTarget(
+ 
+ void CefDownloadManagerDelegateImpl::OnBrowserDestroyed(
+     CefBrowserHostBase* browser) {
++  CefRefPtr<CefDownloadHandler> handler;
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-detached-downloads")) {
++    handler = GetDownloadHandler(browser);
++  }
+   for (auto& [item, item_browser] : item_browser_map_) {
+     if (item_browser == browser) {
+-      // Don't call back into browsers that have been destroyed. We're not
+-      // canceling the download so it will continue silently until it completes
+-      // or until the associated browser context is destroyed.
++      if (handler && NeedsDownloadUpdates(item.get())) {
++        detached_download_handlers_.emplace(item, handler);
++      }
+       item_browser = nullptr;
+     }
+   }
+diff --git a/libcef/browser/download_manager_delegate_impl.h b/libcef/browser/download_manager_delegate_impl.h
+index 5843c0d8e..d16b6e0c9 100644
+--- a/libcef/browser/download_manager_delegate_impl.h
++++ b/libcef/browser/download_manager_delegate_impl.h
+@@ -10,6 +10,7 @@
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
++#include "cef/include/cef_download_handler.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/download_manager_delegate.h"
+ #include "components/download/public/common/download_item.h"
+@@ -66,6 +67,8 @@ class CefDownloadManagerDelegateImpl
+   using ItemBrowserMap =
+       std::map<raw_ptr<download::DownloadItem>, raw_ptr<CefBrowserHostBase>>;
+   ItemBrowserMap item_browser_map_;
++  std::map<raw_ptr<download::DownloadItem>, CefRefPtr<CefDownloadHandler>>
++      detached_download_handlers_;
+ };
+ 
+ #endif  // CEF_LIBCEF_BROWSER_DOWNLOAD_MANAGER_DELEGATE_IMPL_H_
+diff --git a/libcef/browser/net_service/resource_request_handler_wrapper.cc b/libcef/browser/net_service/resource_request_handler_wrapper.cc
+index efabfd257..f396dcec0 100644
+--- a/libcef/browser/net_service/resource_request_handler_wrapper.cc
++++ b/libcef/browser/net_service/resource_request_handler_wrapper.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ 
++#include "base/command_line.h"
+ #include "base/memory/raw_ptr.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/context.h"
+@@ -48,6 +49,11 @@ namespace {
+ const int kLoadNoCookiesFlags =
+     net::LOAD_DO_NOT_SEND_COOKIES | net::LOAD_DO_NOT_SAVE_COOKIES;
+ 
++bool UseDetachedDownloadTransport() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "taiga-detached-downloads");
++}
++
+ class RequestCallbackWrapper : public CefCallback {
+  public:
+   using Callback = base::OnceCallback<void(bool /* allow */)>;
+@@ -110,6 +116,7 @@ class InterceptedRequestHandlerWrapper : public InterceptedRequestHandler {
+       request_ = request;
+       request_was_redirected_ = request_was_redirected;
+       was_custom_handled_ = false;
++      body_forwarded_ = false;
+       cancel_callback_ = std::move(cancel_callback);
+     }
+ 
+@@ -122,6 +129,7 @@ class InterceptedRequestHandlerWrapper : public InterceptedRequestHandler {
+     bool request_was_redirected_ = false;
+     bool was_custom_handled_ = false;
+     bool accept_language_added_ = false;
++    bool body_forwarded_ = false;
+     CancelRequestCallback cancel_callback_;
+   };
+ 
+@@ -1100,6 +1108,10 @@ class InterceptedRequestHandlerWrapper : public InterceptedRequestHandler {
+       }
+     }
+ 
++    // An accepted navigation download takes over these loader endpoints. At
++    // that point the consumer, not the initiating browser, owns the body.
++    // For ordinary navigations closing the frame disconnects the consumer.
++    state->body_forwarded_ = body.is_valid() && !state->was_custom_handled_;
+     return body;
+   }
+ 
+@@ -1310,6 +1322,25 @@ class InterceptedRequestHandlerWrapper : public InterceptedRequestHandler {
+     RequestMap request_map;
+     request_map.swap(request_map_);
+ 
++    if (init_state_->browser_ &&
++        (init_state_->is_navigation_ || init_state_->is_download_) &&
++        UseDetachedDownloadTransport()) {
++      for (auto it = request_map.begin(); it != request_map.end();) {
++        auto current = it++;
++        auto& state = current->second;
++        if (state->body_forwarded_) {
++          // Keep only the transport alive. Do not call a browser-bound
++          // handler after its browser has been destroyed.
++          state->handler_ = nullptr;
++          state->scheme_factory_ = nullptr;
++          state->cookie_filter_ = nullptr;
++          state->pending_request_ = nullptr;
++          state->pending_response_ = nullptr;
++          request_map_.insert(request_map.extract(current));
++        }
++      }
++    }
++
+     // Notify handlers for in-progress requests.
+     for (const auto& [key, value] : request_map) {
+       CallHandlerOnComplete(

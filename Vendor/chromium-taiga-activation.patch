@@ -1,0 +1,64 @@
+--- a/chrome/browser/extensions/api/tabs/tabs_api.cc
++++ b/chrome/browser/extensions/api/tabs/tabs_api.cc
+@@ -35,6 +35,10 @@
+ #include "chrome/browser/translate/chrome_translate_client.h"
+ #include "chrome/browser/translate/translate_service.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#if BUILDFLAG(ENABLE_CEF)
++// CEF is linked above Chrome; a GN dependency here would be circular.
++#include "cef/libcef/browser/chrome/browser_delegate.h"  // nogncheck
++#endif
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/browser_window/public/create_browser_window.h"
+ #include "chrome/browser/ui/incognito_allowed_url.h"
+@@ -1697,6 +1701,11 @@
+   if (params.update_info.focused) {
+     if (*params.update_info.focused) {
+       browser_window->Activate();
++#if BUILDFLAG(ENABLE_CEF)
++      if (auto* delegate = browser->cef_delegate()) {
++        delegate->OnTabActivationRequested(window_controller->GetActiveTab());
++      }
++#endif
+     } else {
+       browser_window->Deactivate();
+     }
+@@ -2866,6 +2875,13 @@
+     tab_list.ActivateTab(tab_list.GetTab(tab_index)->GetHandle());
+     DCHECK_EQ(tab_index, tab_list.GetActiveIndex());
+   }
++#if BUILDFLAG(ENABLE_CEF)
++  // Native embedders can expose several underlying Chrome windows as tabs.
++  // Report explicit intent even if this Chrome window already has it active.
++  if (auto* delegate = browser.cef_delegate()) {
++    delegate->OnTabActivationRequested(tab_list.GetTab(tab_index)->GetContents());
++  }
++#endif
+   return true;
+ }
+ 
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -35,6 +35,10 @@
+ #include "chrome/browser/ui/browser_window.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#if BUILDFLAG(ENABLE_CEF)
++// CEF is linked above Chrome; a GN dependency here would be circular.
++#include "cef/libcef/browser/chrome/browser_delegate.h"  // nogncheck
++#endif
+ #include "chrome/browser/ui/browser_window/public/desktop_browser_window_capabilities.h"
+ #include "chrome/browser/ui/exclusive_access/exclusive_access_manager.h"
+ #include "chrome/browser/ui/exclusive_access/fullscreen_controller.h"
+@@ -751,6 +755,11 @@
+   }
+   browser_->GetTabStripModel()->ActivateTabAt(index);
+   window_->Activate();
++#if BUILDFLAG(ENABLE_CEF)
++  if (auto* delegate = browser_->cef_delegate()) {
++    delegate->OnTabActivationRequested(contents);
++  }
++#endif
+ }
+ 
+ bool BrowserWebContentsDelegate::IsContentsActive(

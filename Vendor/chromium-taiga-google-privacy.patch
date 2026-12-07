@@ -1,0 +1,343 @@
+diff --git a/chrome/browser/push_messaging/push_messaging_service_factory.cc b/chrome/browser/push_messaging/push_messaging_service_factory.cc
+index 8d5ac87a908..485f945dfc3 100644
+--- a/chrome/browser/push_messaging/push_messaging_service_factory.cc
++++ b/chrome/browser/push_messaging/push_messaging_service_factory.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/ptr_util.h"
+ #include "build/chromeos_buildflags.h"
+@@ -30,8 +31,10 @@ PushMessagingServiceImpl* PushMessagingServiceFactory::GetForProfile(
+     content::BrowserContext* context) {
+   // The Push API is not currently supported in incognito mode.
+   // See https://crbug.com/41124656.
+-  if (context->IsOffTheRecord())
++  if (context->IsOffTheRecord() ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-google-privacy")) {
+     return nullptr;
++  }
+ 
+   return static_cast<PushMessagingServiceImpl*>(
+       GetInstance()->GetServiceForBrowserContext(context, true));
+diff --git a/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc b/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
+index 88baa977997..a9d6e53ae1f 100644
+--- a/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
++++ b/chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ #include "chrome/browser/safe_browsing/notification_telemetry/notification_telemetry_service_factory.h"
+ 
++#include "base/command_line.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "build/build_config.h"
+@@ -43,6 +44,11 @@ NotificationTelemetryServiceFactory::NotificationTelemetryServiceFactory()
+ std::unique_ptr<KeyedService>
+ NotificationTelemetryServiceFactory::BuildServiceInstanceForBrowserContext(
+     content::BrowserContext* context) const {
++  // This telemetry service assumes the Google push service is available.
++  // TAIGA provisions neither service, including for previously opted-in profiles.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-google-privacy")) {
++    return nullptr;
++  }
+ // Exclude Android arm32 devices for performance and memory reasons.
+ // The ClientIncidentReport proto used to send these reports increases the
+ // Android binary size by more than the arm32 threshold.
+diff --git a/components/gcm_driver/gcm_driver_desktop.cc b/components/gcm_driver/gcm_driver_desktop.cc
+index 01250860e51..196aa220b6d 100644
+--- a/components/gcm_driver/gcm_driver_desktop.cc
++++ b/components/gcm_driver/gcm_driver_desktop.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+@@ -1189,6 +1190,12 @@ GCMClient::Result GCMDriverDesktop::EnsureStarted(
+     GCMClient::StartMode start_mode) {
+   DCHECK(ui_thread_->RunsTasksInCurrentSequence());
+ 
++  // A restored subscription must not start Google's device check-in or MCS
++  // socket. Web Notifications and WebRTC don't need this driver.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-google-privacy")) {
++    return GCMClient::GCM_DISABLED;
++  }
++
+   if (gcm_started_)
+     return GCMClient::SUCCESS;
+ 
+diff --git a/components/policy/core/browser/configuration_policy_pref_store.cc b/components/policy/core/browser/configuration_policy_pref_store.cc
+index 26df52c24c4..f9d5da920f2 100644
+--- a/components/policy/core/browser/configuration_policy_pref_store.cc
++++ b/components/policy/core/browser/configuration_policy_pref_store.cc
+@@ -9,6 +9,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/metrics/histogram_functions.h"
+ #include "base/observer_list.h"
+@@ -42,6 +43,38 @@ void LogErrors(std::unique_ptr<PolicyErrorMap> errors,
+   }
+ }
+ 
++// Apply after policy mapping so imported user prefs and Chrome settings cannot
++// silently turn the browser's Google integrations back on. Leave the stored
++// user values and the underlying website permissions intact.
++void ApplyTaigaGooglePrivacy(PrefValueMap& prefs) {
++  constexpr const char* kDisabledPrefs[] = {
++      "alternate_error_pages.enabled",
++      "async_dns.enabled",
++      "privacy_sandbox.m1.ad_measurement_enabled",
++      "privacy_sandbox.m1.fledge_enabled",
++      "privacy_sandbox.m1.topics_enabled",
++      "profile.password_manager_leak_detection",
++      "safebrowsing.deep_scanning_enabled",
++      "safebrowsing.enabled",
++      "safebrowsing.enhanced",
++      "safebrowsing.extended_reporting_opt_in_allowed",
++      "safebrowsing.scout_reporting_enabled",
++      "search.suggest_enabled",
++      "signin.allowed",
++      "signin.allowed_on_next_startup",
++      "spellcheck.use_spelling_service",
++      "translate.enabled",
++      "url_keyed_anonymized_data_collection.enabled",
++      "user_experience_metrics.reporting_enabled",
++  };
++  for (const char* pref : kDisabledPrefs) {
++    prefs.SetBoolean(pref, false);
++  }
++  prefs.SetString("dns_over_https.mode", "off");
++  prefs.SetInteger("net.network_prediction_options", 2);  // Never.
++  prefs.SetInteger("variations_restrictions_by_policy", 2);  // All disabled.
++}
++
+ bool IsLevel(PolicyLevel level, PolicyMap::const_reference iter) {
+   return iter.second.level == level;
+ }
+@@ -145,6 +178,11 @@ ConfigurationPolicyPrefStore::CreatePreferencesFromPolicies() {
+                                      errors.get(), &deprecated_policies,
+                                      &future_policies);
+ 
++  if (level_ == POLICY_LEVEL_MANDATORY &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-google-privacy")) {
++    ApplyTaigaGooglePrivacy(*prefs);
++  }
++
+   base::UmaHistogramBoolean("Enterprise.CloudPolicy.HasPreferenceMappingErrors",
+                             !errors->empty());
+ 
+diff --git a/components/variations/net/variations_http_headers.cc b/components/variations/net/variations_http_headers.cc
+index 5d35d51f56c..8ec987bc9c7 100644
+--- a/components/variations/net/variations_http_headers.cc
++++ b/components/variations/net/variations_http_headers.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -25,7 +26,6 @@
+ #include "url/gurl.h"
+ 
+ #if BUILDFLAG(IS_IOS)
+-#include "base/command_line.h"
+ #include "components/variations/net/variations_flags.h"
+ #include "net/base/url_util.h"
+ #endif  // BUILDFLAG(IS_IOS)
+@@ -124,6 +124,9 @@ URLValidationResult GetUrlValidationResult(const GURL& url) {
+ // rather than `headers`, to be exempted from CORS checks, and to avoid exposing
+ // the header to service workers.
+ bool ShouldAppendVariationsHeader(const GURL& url, InIncognito incognito) {
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-google-privacy")) {
++    return false;
++  }
+   // Note the criteria for attaching client experiment headers:
+   // 1. We only transmit to Google owned domains which can evaluate
+   // experiments.
+diff --git a/content/browser/network_service_instance_impl.cc b/content/browser/network_service_instance_impl.cc
+index 4cca47fb947..b0cdb97834b 100644
+--- a/content/browser/network_service_instance_impl.cc
++++ b/content/browser/network_service_instance_impl.cc
+@@ -10,6 +10,7 @@
+ #include <string>
+ #include <string_view>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/base_paths.h"
+ #include "base/callback_list.h"
+@@ -653,10 +654,18 @@ network::mojom::NetworkService* GetNetworkService() {
+                           "restarting service.";
+           ServiceProcessHost::Options options;
+           options.WithDisplayName(u"Network Service");
++          std::vector<std::string> extra_switches;
+           if (g_network_service_crashes_on_next_startup) {
+             g_network_service_crashes_on_next_startup = false;
+-            options.WithExtraCommandLineSwitches(
+-                {switches::kUtilityImmediateCrashForTesting});
++            extra_switches.emplace_back(
++                switches::kUtilityImmediateCrashForTesting);
++          }
++          if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++                  "taiga-google-privacy")) {
++            extra_switches.emplace_back("taiga-google-privacy");
++          }
++          if (!extra_switches.empty()) {
++            options.WithExtraCommandLineSwitches(std::move(extra_switches));
+           }
+           options.WithObserver(g_observed_network_service->AsWeakObserver());
+           ServiceProcessHost::Launch(std::move(receiver), std::move(options));
+diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
+index 7420f19f602..bd174d04702 100644
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -7,7 +7,9 @@
+ #include <algorithm>
+ #include <optional>
+ #include <string>
++#include <string_view>
+ 
++#include "base/command_line.h"
+ #include "base/debug/crash_logging.h"
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/functional/bind.h"
+@@ -20,6 +22,7 @@
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/cookies/cookie_setting_override.h"
+ #include "net/cookies/cookie_util.h"
+ #include "net/url_request/clear_site_data.h"
+@@ -43,6 +46,40 @@
+ namespace network {
+ 
+ namespace {
++
++// Cover browser-originated service requests even when their paths change.
++// Navigations and requests from website or extension origins bypass this check.
++bool IsGoogleServiceHost(const GURL& url) {
++  constexpr std::string_view kServiceDomains[] = {
++      "chromeconnectivitycheck.com",
++      "doubleclick.net",
++      "ggpht.com",
++      "google-analytics.com",
++      "googleadservices.com",
++      "googleapis.com",
++      "googlesyndication.com",
++      "googletagmanager.com",
++      "googletagservices.com",
++      "googleusercontent.com",
++      "googlevideo.com",
++      "gstatic.com",
++      "gvt1.com",
++      "gvt2.com",
++      "gvt3.com",
++      "ohttp-relay-safebrowsing-chrome.google.fastly-edge.com",
++      "youtube.com",
++      "ytimg.com",
++  };
++  for (auto domain : kServiceDomains) {
++    if (url.DomainIs(domain)) {
++      return true;
++    }
++  }
++  return net::registry_controlled_domains::GetDomainAndRegistry(
++             url, net::registry_controlled_domains::EXCLUDE_PRIVATE_REGISTRIES)
++      .starts_with("google.");
++}
++
+ // Returns the permissions policy saved for the request in the loader. The
+ // loader should outlive the caller of this method.
+ base::optional_ref<const network::PermissionsPolicy> GetPermissionsPolicy(
+@@ -100,6 +137,25 @@ int NetworkServiceNetworkDelegate::OnBeforeURLRequest(
+     effective_url = &request->url();
+   }
+ 
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-google-privacy")) {
++    const auto& initiator = request->initiator();
++    const bool browser_initiated =
++        !initiator || initiator->scheme() == "devtools" ||
++        initiator->scheme() == "chrome" ||
++        initiator->scheme() == "chrome-search" ||
++        initiator->scheme() == "chrome-untrusted";
++    if (browser_initiated &&
++        request->isolation_info().request_type() ==
++            net::IsolationInfo::RequestType::kOther &&
++        IsGoogleServiceHost(*effective_url)) {
++      return net::ERR_BLOCKED_BY_CLIENT;
++    }
++    // Final boundary for headers inserted by the browser or a renderer.
++    request->RemoveRequestHeaderByName("X-Client-Data");
++    request->RemoveRequestHeaderByName("X-Chrome-Connected");
++    request->RemoveRequestHeaderByName("X-Chrome-ID-Consistency-Request");
++  }
+   MaybeTruncateReferrer(request, *effective_url);
+ 
+   NetworkService* network_service = network_context_->network_service();
+diff --git a/services/network/p2p/socket_manager.cc b/services/network/p2p/socket_manager.cc
+index d92d91fa980..01ea207cca2 100644
+--- a/services/network/p2p/socket_manager.cc
++++ b/services/network/p2p/socket_manager.cc
+@@ -10,6 +10,7 @@
+ #include <optional>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+@@ -49,6 +50,13 @@ const uint8_t kPublicIPv6Host[] = {
+     0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88};
+ const int kPublicPort = 53;  // DNS port.
+ 
++// UDP connect here selects a route without sending a datagram. Documentation
++// addresses select the default route without targeting Google's resolvers.
++constexpr uint8_t kTaigaRouteIPv4[] = {192, 0, 2, 1};
++constexpr uint8_t kTaigaRouteIPv6[] = {
++    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
++constexpr int kTaigaRoutePort = 9;
++
+ // Experimentation shows that creating too many sockets creates odd problems
+ // because of resource exhaustion in the Unix sockets domain.
+ // Trouble has been seen on Linux at 3479 sockets in test, so leave a margin.
+@@ -341,18 +349,21 @@ void P2PSocketManager::GetDefaultLocalAddress(int family,
+                         net::handles::kInvalidNetworkHandle,
+                         nullptr /* net_log */, net::NetLogSource());
+ 
+-  net::IPAddress ip_address;
+-  if (family == AF_INET) {
+-    ip_address = net::IPAddress(kPublicIPv4Host);
+-  } else {
+-    ip_address = net::IPAddress(kPublicIPv6Host);
+-  }
++  const bool taiga_privacy = base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "taiga-google-privacy");
++  const auto ip_address =
++      family == AF_INET
++          ? (taiga_privacy ? net::IPAddress(kTaigaRouteIPv4)
++                           : net::IPAddress(kPublicIPv4Host))
++          : (taiga_privacy ? net::IPAddress(kTaigaRouteIPv6)
++                           : net::IPAddress(kPublicIPv6Host));
++  const int port = taiga_privacy ? kTaigaRoutePort : kPublicPort;
+ 
+   auto* socket_ptr = socket.get();
+   auto split_connect_callback = base::SplitOnceCallback(base::BindOnce(
+       &P2PSocketManager::FinishGetDefaultLocalAddress,
+       weak_factory_.GetWeakPtr(), std::move(socket), std::move(callback)));
+-  int rv = socket_ptr->ConnectAsync(net::IPEndPoint(ip_address, kPublicPort),
++  int rv = socket_ptr->ConnectAsync(net::IPEndPoint(ip_address, port),
+                                     std::move(split_connect_callback.first));
+   // If ConnectAsync returns synchronously then it will never run the callback
+   // that was passed in, so run the callback here to make sure

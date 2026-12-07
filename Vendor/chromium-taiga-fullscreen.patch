@@ -1,0 +1,19 @@
+diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+--- a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
++++ b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+@@ -685,7 +685,14 @@
+   }
+ 
+   if (enter_fullscreen) {
+-    if (web_contents->IsBeingVisiblyCaptured()) {
++    bool within_tab = web_contents->IsBeingVisiblyCaptured();
++#if BUILDFLAG(IS_MAC)
++    // TAIGA embeds the browser window below its native window chrome. Keep
++    // the DOM fullscreen state and let the embedder present the screen.
++    within_tab |= base::CommandLine::ForCurrentProcess()->HasSwitch(
++        "taiga-embedded-page-fullscreen");
++#endif
++    if (within_tab) {
+       FullscreenWithinTabHelper::CreateForWebContents(web_contents);
+       FullscreenWithinTabHelper::FromWebContents(web_contents)
+           ->SetIsFullscreenWithinTab(true);

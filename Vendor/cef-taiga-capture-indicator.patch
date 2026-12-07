@@ -1,0 +1,165 @@
+--- a/libcef/browser/media_stream_registrar.h
++++ b/libcef/browser/media_stream_registrar.h
+@@ -28,7 +28,15 @@
+       bool has_video,
+       bool has_audio);
+ 
++  // Preserve the browser's native indicator while reporting capture to CEF.
++  content::MediaResponseCallback TrackMediaResponse(
++      content::MediaResponseCallback callback);
++
+  private:
++  std::unique_ptr<content::MediaStreamUI> TrackMediaStream(
++      bool has_video,
++      bool has_audio,
++      std::unique_ptr<content::MediaStreamUI> native_ui);
+   friend class CefMediaStreamUI;
+ 
+   // Called from CefMediaStreamUI.
+--- a/libcef/browser/media_stream_registrar.cc
++++ b/libcef/browser/media_stream_registrar.cc
+@@ -4,15 +4,23 @@
+ 
+ #include "cef/libcef/browser/media_stream_registrar.h"
+ 
++#include <utility>
++
++#include "base/functional/bind.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/thread_util.h"
++#include "third_party/blink/public/mojom/mediastream/media_stream.mojom.h"
+ 
+ class CefMediaStreamUI : public content::MediaStreamUI {
+  public:
+   CefMediaStreamUI(base::WeakPtr<CefMediaStreamRegistrar> registrar,
+                    bool has_video,
+-                   bool has_audio)
+-      : registrar_(registrar), has_video_(has_video), has_audio_(has_audio) {}
++                   bool has_audio,
++                   std::unique_ptr<content::MediaStreamUI> native_ui)
++      : registrar_(registrar),
++        has_video_(has_video),
++        has_audio_(has_audio),
++        native_ui_(std::move(native_ui)) {}
+ 
+   ~CefMediaStreamUI() override {
+     if (registrar_) {
+@@ -33,6 +41,11 @@
+       label_ = label;
+       registrar_->RegisterMediaStream(label, has_video_, has_audio_);
+     }
++    if (native_ui_) {
++      return native_ui_->OnStarted(std::move(stop), std::move(source), label,
++                                   std::move(screen_capture_ids),
++                                   std::move(state_change));
++    }
+     return 0;
+   }
+ 
+@@ -40,15 +53,41 @@
+       const std::string& label,
+       const content::DesktopMediaID& old_media_id,
+       const content::DesktopMediaID& new_media_id,
+-      bool captured_surface_control_active) override {}
++      bool captured_surface_control_active) override {
++    if (native_ui_) {
++      native_ui_->OnDeviceStoppedForSourceChange(
++          label, old_media_id, new_media_id, captured_surface_control_active);
++    }
++  }
+ 
+   void OnDeviceStopped(const std::string& label,
+-                       const content::DesktopMediaID& media_id) override {}
++                       const content::DesktopMediaID& media_id) override {
++    if (native_ui_) {
++      native_ui_->OnDeviceStopped(label, media_id);
++    }
++  }
++
++  void OnRegionCaptureRectChanged(
++      const std::optional<gfx::Rect>& region_capture_rect) override {
++    if (native_ui_) {
++      native_ui_->OnRegionCaptureRectChanged(region_capture_rect);
++    }
++  }
++
++  void SetFocus(const content::DesktopMediaID& media_id,
++                bool focus,
++                bool is_from_microtask,
++                bool is_from_timer) override {
++    if (native_ui_) {
++      native_ui_->SetFocus(media_id, focus, is_from_microtask, is_from_timer);
++    }
++  }
+ 
+  private:
+   base::WeakPtr<CefMediaStreamRegistrar> registrar_;
+   const bool has_video_;
+   const bool has_audio_;
++  std::unique_ptr<content::MediaStreamUI> native_ui_;
+   std::string label_;
+ };
+ 
+@@ -58,14 +97,48 @@
+ std::unique_ptr<content::MediaStreamUI>
+ CefMediaStreamRegistrar::MaybeCreateMediaStreamUI(bool has_video,
+                                                   bool has_audio) {
++  return TrackMediaStream(has_video, has_audio, nullptr);
++}
++
++content::MediaResponseCallback CefMediaStreamRegistrar::TrackMediaResponse(
++    content::MediaResponseCallback callback) {
++  return base::BindOnce(
++      [](base::WeakPtr<CefMediaStreamRegistrar> registrar,
++         content::MediaResponseCallback callback,
++         const blink::mojom::StreamDevicesSet& devices,
++         blink::mojom::MediaStreamRequestResult result,
++         std::unique_ptr<content::MediaStreamUI> native_ui) {
++        if (registrar && result == blink::mojom::MediaStreamRequestResult::OK) {
++          bool has_video = false;
++          bool has_audio = false;
++          for (const auto& stream : devices.stream_devices) {
++            has_video |= stream->video_device.has_value();
++            has_audio |= stream->audio_device.has_value();
++          }
++          if (has_video || has_audio) {
++            native_ui = registrar->TrackMediaStream(
++                has_video, has_audio, std::move(native_ui));
++          }
++        }
++        std::move(callback).Run(devices, result, std::move(native_ui));
++      },
++      weak_ptr_factory_.GetWeakPtr(), std::move(callback));
++}
++
++std::unique_ptr<content::MediaStreamUI>
++CefMediaStreamRegistrar::TrackMediaStream(
++    bool has_video,
++    bool has_audio,
++    std::unique_ptr<content::MediaStreamUI> native_ui) {
+   // Only create the object if the callback will be executed.
+   if (auto client = browser_->GetClient()) {
+     if (auto handler = client->GetDisplayHandler()) {
+       return std::make_unique<CefMediaStreamUI>(weak_ptr_factory_.GetWeakPtr(),
+-                                                has_video, has_audio);
++                                                has_video, has_audio,
++                                                std::move(native_ui));
+     }
+   }
+-  return nullptr;
++  return native_ui;
+ }
+ 
+ void CefMediaStreamRegistrar::RegisterMediaStream(const std::string& label,
+--- a/libcef/browser/media_access_query.cc
++++ b/libcef/browser/media_access_query.cc
+@@ -405,7 +405,8 @@
+       query.ExecuteCallback(CEF_MEDIA_PERMISSION_NONE);
+     } else {
+       // Proceed with default handling.
+-      return query.DisconnectCallback();
++      return browser->GetMediaStreamRegistrar()->TrackMediaResponse(
++          query.DisconnectCallback());
+     }
+   }
+ 

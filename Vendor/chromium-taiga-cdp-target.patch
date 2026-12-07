@@ -1,0 +1,105 @@
+--- a/chrome/browser/devtools/protocol/target_handler.h
++++ b/chrome/browser/devtools/protocol/target_handler.h
+@@ -7,8 +7,13 @@
+ 
+ #include <set>
+ 
++#include "base/memory/scoped_refptr.h"
+ #include "chrome/browser/devtools/protocol/target.h"
+ #include "net/base/host_port_pair.h"
++
++namespace content {
++class DevToolsAgentHost;
++}
+ 
+ using RemoteLocations = std::set<net::HostPortPair>;
+ 
+@@ -16,7 +21,8 @@
+  public:
+   TargetHandler(protocol::UberDispatcher* dispatcher,
+                 bool is_trusted,
+-                bool may_read_local_files);
++                bool may_read_local_files,
++                content::DevToolsAgentHost* profile_owner);
+ 
+   TargetHandler(const TargetHandler&) = delete;
+   TargetHandler& operator=(const TargetHandler&) = delete;
+@@ -49,6 +55,7 @@
+   RemoteLocations remote_locations_;
+   const bool is_trusted_;
+   const bool may_read_local_files_;
++  const scoped_refptr<content::DevToolsAgentHost> profile_owner_;
+ };
+ 
+ #endif  // CHROME_BROWSER_DEVTOOLS_PROTOCOL_TARGET_HANDLER_H_
+--- a/chrome/browser/devtools/protocol/target_handler.cc
++++ b/chrome/browser/devtools/protocol/target_handler.cc
+@@ -10,6 +10,7 @@
+ #include "base/notreached.h"
+ #include "chrome/browser/devtools/chrome_devtools_manager_delegate.h"
+ #include "chrome/browser/devtools/devtools_browser_context_manager.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -22,6 +23,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/webapps/isolated_web_apps/scheme.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/url_constants.h"
+@@ -57,8 +59,11 @@
+ 
+ TargetHandler::TargetHandler(protocol::UberDispatcher* dispatcher,
+                              bool is_trusted,
+-                             bool may_read_local_files)
+-    : is_trusted_(is_trusted), may_read_local_files_(may_read_local_files) {
++                             bool may_read_local_files,
++                             content::DevToolsAgentHost* profile_owner)
++    : is_trusted_(is_trusted),
++      may_read_local_files_(may_read_local_files),
++      profile_owner_(profile_owner) {
+   protocol::Target::Dispatcher::wire(dispatcher, this);
+ }
+ 
+@@ -108,7 +113,18 @@
+     return protocol::Response::FallThrough();
+   }
+   Profile* profile = nullptr;
+-  if (browser_context_id.has_value()) {
++  if (profile_owner_) {
++    auto* context = profile_owner_->GetBrowserContext();
++    if (!context || context->ShutdownStarted()) {
++      return protocol::Response::ServerError(
++          "The target has no browser context");
++    }
++    if (browser_context_id && *browser_context_id != context->UniqueId()) {
++      return protocol::Response::InvalidParams(
++          "Browser context does not belong to this target");
++    }
++    profile = Profile::FromBrowserContext(context);
++  } else if (browser_context_id.has_value()) {
+     std::string profile_id = browser_context_id.value();
+     profile =
+         DevToolsBrowserContextManager::GetInstance().GetProfileById(profile_id);
+--- a/chrome/browser/devtools/chrome_devtools_session.cc
++++ b/chrome/browser/devtools/chrome_devtools_session.cc
+@@ -114,9 +114,15 @@
+   }
+   if (IsDomainAvailableToUntrustedClient<TargetHandler>() ||
+       channel->GetClient()->IsTrusted()) {
++    content::DevToolsAgentHost* profile_owner = nullptr;
++    if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++            "taiga-browser-control") &&
++        agent_host->GetType() != content::DevToolsAgentHost::kTypeBrowser) {
++      profile_owner = agent_host;
++    }
+     target_handler_ = std::make_unique<TargetHandler>(
+         dispatcher(), channel->GetClient()->IsTrusted(),
+-        channel->GetClient()->MayReadLocalFiles());
++        channel->GetClient()->MayReadLocalFiles(), profile_owner);
+   }
+   if (IsDomainAvailableToUntrustedClient<BrowserHandler>() ||
+       channel->GetClient()->IsTrusted()) {

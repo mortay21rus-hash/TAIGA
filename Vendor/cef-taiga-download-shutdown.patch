@@ -1,0 +1,240 @@
+diff --git a/libcef/browser/devtools/devtools_controller.cc b/libcef/browser/devtools/devtools_controller.cc
+index b91dc5a..978ef39 100644
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -11,18 +11,26 @@
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
++#include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/devtools/devtools_util.h"
++#include "cef/libcef/browser/download_manager_delegate_impl.h"
+ #include "cef/libcef/browser/thread_util.h"
++#include "chrome/browser/download/download_core_service.h"
++#include "chrome/browser/download/download_core_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "components/viz/common/frame_sinks/copy_output_request.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "components/viz/common/surfaces/surface_id.h"
+ #include "components/viz/host/host_frame_sink_manager.h"
+ #include "content/browser/compositor/surface_utils.h"
+ #include "content/browser/renderer_host/render_widget_host_view_base.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/download_manager.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/gfx/codec/jpeg_codec.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -36,6 +44,44 @@ std::string EncodeBackdrop(const SkBitmap& bitmap) {
+   return jpeg ? base::Base64Encode(*jpeg) : std::string();
+ }
+ 
++bool ReconnectDownloads(content::WebContents* contents,
++                        const base::DictValue* params) {
++  const auto* rows = params ? params->FindList("downloads") : nullptr;
++  auto browser = CefBrowserHostBase::GetBrowserForContents(contents);
++  if (!rows || rows->size() > 256 || !browser) {
++    return true;
++  }
++  auto* context = contents->GetBrowserContext();
++  if (context->IsOffTheRecord()) {
++    return true;
++  }
++  auto* service = DownloadCoreServiceFactory::GetForBrowserContext(
++      Profile::FromBrowserContext(context));
++  if (!service) {
++    return true;
++  }
++  service->InitializeHistory(
++      DownloadCoreService::DownloadHistoryLoadTrigger::kDownloadsPage);
++  auto* manager = context->GetDownloadManager();
++  if (!manager->IsManagerInitialized()) {
++    return false;
++  }
++  for (const auto& entry : *rows) {
++    const auto* row = entry.GetIfDict();
++    const auto id = row ? row->FindInt("id") : std::nullopt;
++    const auto* start = row ? row->FindString("start") : nullptr;
++    const auto* path = row ? row->FindString("path") : nullptr;
++    int64_t timestamp;
++    if (id && *id > 0 && start && path &&
++        base::StringToInt64(*start, &timestamp) && timestamp > 0) {
++      CefDownloadManagerDelegateImpl::ReconnectDownload(
++          manager, browser.get(), *id, timestamp,
++          base::FilePath::FromUTF8Unsafe(*path));
++    }
++  }
++  return true;
++}
++
+ }  // namespace
+ 
+ CefDevToolsController::CefDevToolsController(
+@@ -100,6 +146,21 @@ int CefDevToolsController::ExecuteDevToolsMethod(
+     return message_id;
+   }
+ 
++  if (method == "TAIGA.reconnectDownloads" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-resumable-shutdown")) {
++    base::DictValue result;
++    result.Set("ready", ReconnectDownloads(inspected_contents_, params));
++    base::DictValue message;
++    message.Set("id", message_id);
++    message.Set("result", std::move(result));
++    std::string wire;
++    if (base::JSONWriter::Write(message, &wire)) {
++      DispatchProtocolMessage(nullptr, base::as_bytes(base::span(wire)));
++    }
++    return message_id;
++  }
++
+   base::DictValue message;
+   message.Set("id", message_id);
+   message.Set("method", method);
+diff --git a/libcef/browser/download_manager_delegate_impl.cc b/libcef/browser/download_manager_delegate_impl.cc
+index 6bd2d02..2d4b889 100644
+--- a/libcef/browser/download_manager_delegate_impl.cc
++++ b/libcef/browser/download_manager_delegate_impl.cc
+@@ -10,9 +10,11 @@
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/logging.h"
++#include "base/no_destructor.h"
+ #include "base/path_service.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/uuid.h"
+ #include "cef/include/cef_download_handler.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/context.h"
+@@ -34,6 +36,20 @@ using download::DownloadItem;
+ 
+ namespace {
+ 
++auto& DownloadDelegates() {
++  static base::NoDestructor<
++      std::map<DownloadManager*, CefDownloadManagerDelegateImpl*>> delegates;
++  return *delegates;
++}
++
++bool IsPreservedDownload(DownloadItem* item) {
++  return item->GetState() == DownloadItem::INTERRUPTED &&
++         item->GetLastReason() ==
++             download::DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN &&
++         !item->GetFullPath().empty() && item->CanResume() &&
++         !item->IsDangerous() && !item->IsInsecure();
++}
++
+ bool NeedsDownloadUpdates(DownloadItem* item) {
+   return item->GetState() == DownloadItem::IN_PROGRESS || item->CanResume();
+ }
+@@ -52,7 +68,15 @@ void RunDownloadTargetCallback(download::DownloadTargetCallback callback,
+                                const base::FilePath& path) {
+   download::DownloadTargetInfo target_info;
+   target_info.target_path = path;
+-  target_info.intermediate_path = path;
++  if (path.IsAbsolute() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-resumable-shutdown")) {
++    target_info.intermediate_path = path.DirName().AppendASCII(
++        ".taiga-" + base::Uuid::GenerateRandomV4().AsLowercaseString() +
++        ".crdownload");
++  } else {
++    target_info.intermediate_path = path;
++  }
+   std::move(callback).Run(std::move(target_info));
+ }
+ 
+@@ -253,7 +277,8 @@ class CefDownloadItemCallbackImpl : public CefDownloadItemCallback {
+ 
+     if (manager_) {
+       DownloadItem* item = manager_->GetDownload(download_id_);
+-      if (item && item->GetState() == DownloadItem::IN_PROGRESS) {
++      if (item && (item->GetState() == DownloadItem::IN_PROGRESS ||
++                   IsPreservedDownload(item))) {
+         item->Cancel(true);
+       }
+     }
+@@ -318,6 +343,7 @@ CefDownloadManagerDelegateImpl::CefDownloadManagerDelegateImpl(
+     DownloadManager* manager)
+     : manager_(manager), manager_ptr_factory_(manager) {
+   DCHECK(manager);
++  DownloadDelegates().emplace(manager, this);
+   manager->AddObserver(this);
+ 
+   DownloadManager::DownloadVector items;
+@@ -331,6 +357,35 @@ CefDownloadManagerDelegateImpl::~CefDownloadManagerDelegateImpl() {
+   ResetManager();
+ }
+ 
++void CefDownloadManagerDelegateImpl::ReconnectDownload(
++    DownloadManager* manager,
++    CefBrowserHostBase* browser,
++    uint32_t id,
++    int64_t start_milliseconds,
++    const base::FilePath& partial_path) {
++  CEF_REQUIRE_UIT();
++  auto found = DownloadDelegates().find(manager);
++  if (found == DownloadDelegates().end() ||
++      browser->GetBrowserContext() != manager->GetBrowserContext()) {
++    return;
++  }
++  auto* delegate = found->second;
++  auto* item = manager->GetDownload(id);
++  if (!item || !IsPreservedDownload(item) ||
++      item->GetStartTime().ToDeltaSinceWindowsEpoch().InMilliseconds() !=
++          start_milliseconds ||
++      item->GetFullPath() != partial_path ||
++      delegate->item_browser_map_.contains(item)) {
++    return;
++  }
++  if (auto handler = GetDownloadHandler(browser)) {
++    item->AddObserver(delegate);
++    delegate->item_browser_map_.emplace(item, nullptr);
++    delegate->detached_download_handlers_.emplace(item, handler);
++    delegate->OnDownloadUpdated(item);
++  }
++}
++
+ void CefDownloadManagerDelegateImpl::OnDownloadUpdated(DownloadItem* download) {
+   CefRefPtr<CefBrowserHostBase> browser = GetBrowser(download);
+   CefRefPtr<CefDownloadHandler> handler;
+@@ -391,7 +446,7 @@ void CefDownloadManagerDelegateImpl::OnDownloadCreated(DownloadManager* manager,
+   // This callback may arrive after DetermineDownloadTarget, so we allow
+   // association from either method.
+   CefRefPtr<CefBrowserHostBase> browser = GetOrAssociateBrowser(item);
+-  if (!browser) {
++  if (!browser && !IsPreservedDownload(item)) {
+     // If the download is rejected (e.g. ALT+click on an invalid protocol link)
+     // then an "interrupted" download will be started via DownloadManagerImpl::
+     // StartDownloadWithId (originating from CreateInterruptedDownload) with no
+@@ -547,6 +602,7 @@ CefRefPtr<CefBrowserHostBase> CefDownloadManagerDelegateImpl::GetBrowser(
+ 
+ void CefDownloadManagerDelegateImpl::ResetManager() {
+   if (manager_) {
++    DownloadDelegates().erase(manager_.get());
+     manager_->RemoveObserver(this);
+     manager_ptr_factory_.InvalidateWeakPtrs();
+     manager_ = nullptr;
+diff --git a/libcef/browser/download_manager_delegate_impl.h b/libcef/browser/download_manager_delegate_impl.h
+index d16b6e0..0490880 100644
+--- a/libcef/browser/download_manager_delegate_impl.h
++++ b/libcef/browser/download_manager_delegate_impl.h
+@@ -34,6 +34,12 @@ class CefDownloadManagerDelegateImpl
+ 
+   ~CefDownloadManagerDelegateImpl() override;
+ 
++  static void ReconnectDownload(content::DownloadManager* manager,
++                                CefBrowserHostBase* browser,
++                                uint32_t id,
++                                int64_t start_milliseconds,
++                                const base::FilePath& partial_path);
++
+  private:
+   // DownloadItem::Observer methods.
+   void OnDownloadUpdated(download::DownloadItem* item) override;

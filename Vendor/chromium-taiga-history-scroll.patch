@@ -1,0 +1,15 @@
+--- a/third_party/blink/renderer/core/dom/document.cc
++++ b/third_party/blink/renderer/core/dom/document.cc
+@@ -3052,6 +3052,12 @@
+   // this function if are currently in process of restoring scroll.
+   if (applying_scroll_restoration_logic_)
+     return;
++  // A remote frame owner can still report display:none while the parent is
++  // laying out its newly restored iframe. Such a document cannot build a
++  // layout tree yet, so applying and consuming its saved scroll state here
++  // would clamp it to zero. Leave restoration pending until it can render.
++  if (!ChildrenCanHaveStyle())
++    return;
+   base::AutoReset<bool> applying_scroll_restoration_logic_scope(
+       &applying_scroll_restoration_logic_, true);
+ 

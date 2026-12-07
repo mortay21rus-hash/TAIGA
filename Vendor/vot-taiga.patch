@@ -1,0 +1,4474 @@
+diff --git a/bun.lock b/bun.lock
+index d57131a..eea2f92 100644
+--- a/bun.lock
++++ b/bun.lock
+@@ -42,6 +42,9 @@
+       },
+     },
+   },
++  "patchedDependencies": {
++    "@vot.js/ext@3.2.2": "patches/@vot.js%2Fext@3.2.2.patch",
++  },
+   "packages": {
+     "@1natsu/wait-element": ["@1natsu/wait-element@5.0.0", "", { "dependencies": { "defu": "^6.1.4", "many-keys-map": "^3.0.0" } }, "sha512-OY5MEgiBNTfpNJvLn1yVYil2HcSfiJfSh3T3urmO96/mlxvm+frDZxZ1ngT0HO3F9usoyNPd0SnEE0SqrVaaEQ=="],
+ 
+diff --git a/dist-ext/update.xml b/dist-ext/update.xml
+index 462eec7..7fbaaa5 100644
+--- a/dist-ext/update.xml
++++ b/dist-ext/update.xml
+@@ -1,6 +1,6 @@
+ <?xml version='1.0' encoding='UTF-8'?>
+ <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
+-  <app appid='dnioaagdjgpcokckfpokpndoblenmfcg'>
++  <app appid='EXTENSION_ID'>
+     <updatecheck codebase='https://github.com/ilyhalight/voice-over-translation/releases/latest/download/vot-extension-chrome.zip' version='1.12.6' />
+   </app>
+ </gupdate>
+diff --git a/package.json b/package.json
+index c8cacc4..44fe0c2 100644
+--- a/package.json
++++ b/package.json
+@@ -95,5 +95,8 @@
+   "engines": {
+     "node": ">=22.12.0",
+     "bun": ">=1.2.0"
++  },
++  "patchedDependencies": {
++    "@vot.js/ext@3.2.2": "patches/@vot.js%2Fext@3.2.2.patch"
+   }
+ }
+diff --git a/patches/@vot.js%2Fext@3.2.2.patch b/patches/@vot.js%2Fext@3.2.2.patch
+new file mode 100644
+index 0000000..8fec75e
+--- /dev/null
++++ b/patches/@vot.js%2Fext@3.2.2.patch
+@@ -0,0 +1,19 @@
++diff --git a/dist/helpers/vk.js b/dist/helpers/vk.js
++index 667da913bfce2520b95fb5bd20a9c5e6ffccfe2e..df6ca9a4cdf4051fcb15a9d583ec165cb41e0889 100644
++--- a/dist/helpers/vk.js
+++++ b/dist/helpers/vk.js
++@@ -45,11 +45,11 @@ export default class VKHelper extends BaseHelper {
++         }
++     }
++     async getVideoId(url) {
++-        const pathID = /^\/(video|clip)-?\d{8,9}_\d{9}$/.exec(url.pathname);
+++        const pathID = /^\/((?:video|clip)-?\d+_\d+)\/?$/.exec(url.pathname);
++         if (pathID) {
++-            return pathID[0].slice(1);
+++            return pathID[1];
++         }
++-        const idInsidePlaylist = /\/playlist\/[^/]+\/(video-?\d{8,9}_\d{9})/.exec(url.pathname);
+++        const idInsidePlaylist = /\/playlists?\/[^/]+\/(video-?\d+_\d+)\/?$/.exec(url.pathname);
++         if (idInsidePlaylist) {
++             return idInsidePlaylist[1];
++         }
+diff --git a/src/VideoHandler.ts b/src/VideoHandler.ts
+index b61f294..6863f4b 100644
+--- a/src/VideoHandler.ts
++++ b/src/VideoHandler.ts
+@@ -48,6 +48,8 @@ import { OverlayVisibilityController } from "./ui/overlayVisibilityController";
+ import { hasValidAccountToken } from "./utils/account";
+ import debug from "./utils/debug";
+ import { getEnvironmentInfo as getEnvironmentInfoImpl } from "./utils/environment";
++import { isTaigaBuild } from "./config/taiga";
++import { withConfirmedLiveVoices } from "./core/taiga-provider-voice";
+ import { GM_fetch, isSupportGMXhr } from "./utils/gm";
+ import {
+   createIntervalIdleChecker,
+@@ -778,6 +780,7 @@ export class VideoHandler {
+     } else if (proxyClientEnabled) {
+       transportHost = resolveProxyWorkerHost(this.data?.proxyWorkerHost);
+     }
++    const ProviderClass = proxyClientEnabled ? VOTNextWorkerProvider : YandexProvider;
+     this.votOpts = {
+       fetchFn: GM_fetch,
+       fetchOpts: {
+@@ -791,7 +794,7 @@ export class VideoHandler {
+         ? this.data?.account?.token
+         : undefined,
+       host: transportHost,
+-      provider: proxyClientEnabled ? VOTNextWorkerProvider : YandexProvider,
++      provider: isTaigaBuild() ? withConfirmedLiveVoices(ProviderClass) : ProviderClass,
+     };
+     this.votClient = new VOTClient(this.votOpts);
+     this.votClient.provider.sessions = await this.votSessionStorage.restore(
+diff --git a/src/audioDownloader/strategies/webAbr.ts b/src/audioDownloader/strategies/webAbr.ts
+index 8f48e28..008fe1e 100644
+--- a/src/audioDownloader/strategies/webAbr.ts
++++ b/src/audioDownloader/strategies/webAbr.ts
+@@ -11,6 +11,8 @@ import {
+ import { type AudioChunk, concatBuffers } from "./audioChunks";
+ import { selectYouTubeAudioFormat } from "./youtubeAudioSelection";
+ import { preprocessYouTubePlayer } from "./ytPlayerSolver.js";
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
++import { solveInSandbox } from "../../extension/youtube-solver/client";
+ 
+ const MEDIA_RANGE_SIZES = [60_000, 80_000, 150_000, 330_000, 460_000];
+ 
+@@ -886,6 +888,7 @@ export function solveYouTubeChallenges(
+   signature?: string,
+   n?: string,
+ ): { signature?: string; n?: string } {
++  if (usesPrivateBridge()) throw new Error("Player code must run in the API-less sandbox");
+   const preparedPlayer = preprocessYouTubePlayer(playerCode);
+   const errors: string[] = [];
+   try {
+@@ -978,7 +981,7 @@ async function* resolveWebEmbeddedFormatUrl(
+     if (!code) {
+       throw new Error("Audio downloader. YouTube player code is unavailable");
+     }
+-    const raw = solveYouTubeChallenges(targetWindow, code, signature, n);
++    const raw = usesPrivateBridge() ? await solveInSandbox(code, signature, n, signal) : solveYouTubeChallenges(targetWindow, code, signature, n);
+     signal.throwIfAborted();
+     const solved = {
+       signature: validPageValue(raw.signature, signature, SIG_PATTERN),
+diff --git a/src/audioDownloader/strategies/youtubePoToken.ts b/src/audioDownloader/strategies/youtubePoToken.ts
+index fc66743..63e4f4b 100644
+--- a/src/audioDownloader/strategies/youtubePoToken.ts
++++ b/src/audioDownloader/strategies/youtubePoToken.ts
+@@ -3,6 +3,8 @@ import debug from "../../utils/debug";
+ import { requestSafariPagePoToken } from "./safariPageBridge";
+ import type { WebAbrWindow } from "./webAbr";
+ import { getTopPageWindow } from "./youtubePage";
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
++import { requestPagePoToken } from "../../extension/page-media/client";
+ 
+ /** Mint a GVS PO token in the native YouTube page realm when possible. */
+ export async function mintPagePoToken(
+@@ -10,6 +12,7 @@ export async function mintPagePoToken(
+   binding: string,
+   signal: AbortSignal,
+ ): Promise<string | undefined> {
++  if (usesPrivateBridge()) return requestPagePoToken(binding, signal);
+   const mainWindow = getTopPageWindow(pageWindow);
+   const realms = new Set<WebAbrWindow>([mainWindow]);
+   if (mainWindow !== pageWindow) realms.add(pageWindow);
+diff --git a/src/audioDownloader/strategies/youtubeSabrPlayer.ts b/src/audioDownloader/strategies/youtubeSabrPlayer.ts
+index c53b7d3..78ce052 100644
+--- a/src/audioDownloader/strategies/youtubeSabrPlayer.ts
++++ b/src/audioDownloader/strategies/youtubeSabrPlayer.ts
+@@ -8,6 +8,8 @@ import {
+   type WebEmbeddedPlayerResponse,
+   type YouTubeConfig,
+ } from "./webAbr";
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
++import { solveInSandbox } from "../../extension/youtube-solver/client";
+ 
+ import { getTopPageWindow } from "./youtubePage";
+ 
+@@ -148,7 +150,7 @@ export async function resolveSabrStreamingUrl(
+   }
+   const code = await response.text();
+   signal.throwIfAborted();
+-  const raw = solveYouTubeChallenges(targetWindow, code, undefined, n);
++  const raw = usesPrivateBridge() ? await solveInSandbox(code, undefined, n, signal) : solveYouTubeChallenges(targetWindow, code, undefined, n);
+   const solvedN = validPageValue(raw.n, n, N_PATTERN);
+   if (!solvedN) {
+     throw new Error("Audio downloader. SABR n challenge solve invalid");
+diff --git a/src/bootstrap/contentLifecycle.ts b/src/bootstrap/contentLifecycle.ts
+new file mode 100644
+index 0000000..0c6d8f6
+--- /dev/null
++++ b/src/bootstrap/contentLifecycle.ts
+@@ -0,0 +1,16 @@
++import { usesPrivateBridge } from "../extension/shared/private-bus";
++
++/** The bridge lives in this isolated world, never on the page's Window. */
++export function bindContentLifecycle(shutdown: () => Promise<void>): void {
++  if (!usesPrivateBridge()) return;
++  const bridge = (globalThis as Record<string, unknown>)
++    .__VOT_EXT_BRIDGE__instance as
++    | { onRetire?: (callback: () => void) => void }
++    | undefined;
++  let retired = false;
++  bridge?.onRetire?.(() => {
++    if (retired) return;
++    retired = true;
++    void shutdown().catch(() => {});
++  });
++}
+diff --git a/src/bootstrap/videoObserverBinding.ts b/src/bootstrap/videoObserverBinding.ts
+index dae8dd9..be0ab17 100644
+--- a/src/bootstrap/videoObserverBinding.ts
++++ b/src/bootstrap/videoObserverBinding.ts
+@@ -41,7 +41,8 @@ type SiteContainerMatch = {
+   container: HTMLElement;
+ };
+ 
+-const boundObservers = new WeakSet<VideoObserver>();
++type ObserverDisposer = () => Promise<void>;
++const boundObservers = new WeakMap<VideoObserver, ObserverDisposer>();
+ 
+ function reportInitError(
+   error: unknown,
+@@ -60,7 +61,7 @@ const RUNTIME_URL_HOSTS = new Set(["peertube", "directlink"]);
+ 
+ export function bindObserverListeners(
+   options: BindObserverListenersOptions,
+-): void {
++): ObserverDisposer {
+   const {
+     videoObserver,
+     videosWrappers,
+@@ -72,8 +73,11 @@ export function bindObserverListeners(
+       getVideoID(site, { fetchFn: GM_fetch, video }),
+   } = options;
+ 
+-  if (boundObservers.has(videoObserver)) return;
+-  boundObservers.add(videoObserver);
++  const existing = boundObservers.get(videoObserver);
++  if (existing) return existing;
++  let disposed = false;
++  let disposal: Promise<void> | undefined;
++  const activeHandlers = new Map<HTMLVideoElement, VideoHandlerLike>();
+ 
+   const initializingVideos = new WeakSet<HTMLVideoElement>();
+   const containerOwners = new WeakMap<HTMLElement, HTMLVideoElement>();
+@@ -81,7 +85,7 @@ export function bindObserverListeners(
+   const pendingVideoByContainer = new WeakMap<HTMLElement, HTMLVideoElement>();
+ 
+   const canInitializeVideo = (video: HTMLVideoElement): boolean =>
+-    video.isConnected && !videosWrappers.has(video);
++    !disposed && video.isConnected && !videosWrappers.has(video);
+ 
+   const clearContainerOwner = (
+     video: HTMLVideoElement,
+@@ -103,6 +107,7 @@ export function bindObserverListeners(
+       return;
+     }
+ 
++    activeHandlers.delete(video);
+     try {
+       await videoHandler.release();
+     } catch (error) {
+@@ -142,6 +147,7 @@ export function bindObserverListeners(
+     try {
+       const nextVideoId = await resolveVideoId(videoHandler.site, newVideo);
+       if (
++        disposed ||
+         nextVideoId !== previousVideoId ||
+         !newVideo.isConnected ||
+         videosWrappers.get(oldVideo) !== videoHandler
+@@ -155,12 +161,18 @@ export function bindObserverListeners(
+       return false;
+     }
+ 
++    if (disposed) {
++      await videoHandler.release();
++      return false;
++    }
+     if (videosWrappers.get(oldVideo) !== videoHandler) {
+       return videosWrappers.get(newVideo) === videoHandler;
+     }
+     videosWrappers.delete(oldVideo);
+     videoContainers.delete(oldVideo);
+     videosWrappers.set(newVideo, videoHandler);
++    activeHandlers.delete(oldVideo);
++    activeHandlers.set(newVideo, videoHandler);
+     videoContainers.set(newVideo, container);
+     containerOwners.set(container, newVideo);
+     return true;
+@@ -170,7 +182,7 @@ export function bindObserverListeners(
+     container?: HTMLElement,
+   ): Promise<void> => {
+     const pendingVideo = container && pendingVideoByContainer.get(container);
+-    if (!pendingVideo) {
++    if (disposed || !pendingVideo) {
+       return;
+     }
+     pendingVideoByContainer.delete(container);
+@@ -185,7 +197,8 @@ export function bindObserverListeners(
+   };
+ 
+   const handleVideoAdded = async (video: HTMLVideoElement) => {
+-    if (videosWrappers.has(video) || initializingVideos.has(video)) return;
++    if (disposed || videosWrappers.has(video) || initializingVideos.has(video))
++      return;
+     initializingVideos.add(video);
+ 
+     try {
+@@ -229,16 +242,23 @@ export function bindObserverListeners(
+       );
+       // Register before async init to prevent duplicate in-flight handlers.
+       videosWrappers.set(video, videoHandler);
++      activeHandlers.set(video, videoHandler);
+       videoContainers.set(video, container);
+       containerOwners.set(container, video);
+ 
+       try {
+         await videoHandler.init();
++        if (disposed) {
++          // Init may finish after retirement and recreate resources.
++          await videoHandler.release();
++          return;
++        }
+         if (videosWrappers.get(video) !== videoHandler) {
+           return;
+         }
+         try {
+           await videoHandler.setCanPlay();
++          if (disposed) await videoHandler.release();
+         } catch (err) {
+           logger.error("Failed to get video data", err);
+           reportInitError(err, "setCanPlay", videoHandler);
+@@ -257,9 +277,8 @@ export function bindObserverListeners(
+     }
+   };
+ 
+-  videoObserver.onVideoAdded.addListener(handleVideoAdded);
+-
+-  videoObserver.onVideoRemoved.addListener(async (video) => {
++  const handleVideoRemoved = async (video: HTMLVideoElement) => {
++    if (disposed) return;
+     const container = videoContainers.get(video);
+     const replacement =
+       container &&
+@@ -282,5 +301,22 @@ export function bindObserverListeners(
+       pendingVideoByContainer.delete(container);
+     }
+     await promotePendingVideo(container);
+-  });
++  };
++  videoObserver.onVideoAdded.addListener(handleVideoAdded);
++  videoObserver.onVideoRemoved.addListener(handleVideoRemoved);
++  const dispose: ObserverDisposer = () => {
++    if (disposal) return disposal;
++    disposed = true;
++    videoObserver.onVideoAdded.removeListener(handleVideoAdded);
++    videoObserver.onVideoRemoved.removeListener(handleVideoRemoved);
++    disposal = Promise.all(
++      Array.from(activeHandlers.keys(), async (video) => {
++        clearContainerOwner(video);
++        await releaseVideoHandler(video, "extension retired");
++      }),
++    ).then(() => {});
++    return disposal;
++  };
++  boundObservers.set(videoObserver, dispose);
++  return dispose;
+ }
+diff --git a/src/components/Settings/SettingsMiscSection.tsx b/src/components/Settings/SettingsMiscSection.tsx
+index 2766ae8..fbade34 100644
+--- a/src/components/Settings/SettingsMiscSection.tsx
++++ b/src/components/Settings/SettingsMiscSection.tsx
+@@ -1,3 +1,4 @@
++import { isTaigaBuild } from "../../config/taiga";
+ import { type JSX, mergeProps } from "solid-js";
+ import {
+   localizationProvider,
+@@ -38,6 +39,7 @@ export function SettingsMiscSection(
+         }}
+       />
+       <Switch
++        hidden={isTaigaBuild()}
+         heading={t("sendErrorReports")}
+         description={t("sendErrorReportsDescription")}
+         checked={settings.sendErrorReports}
+diff --git a/src/config/taiga.ts b/src/config/taiga.ts
+new file mode 100644
+index 0000000..7369224
+--- /dev/null
++++ b/src/config/taiga.ts
+@@ -0,0 +1,4 @@
++/** TAIGA builds keep translation traffic while disabling internal telemetry. */
++export function isTaigaBuild(): boolean {
++  return (globalThis as typeof globalThis & { TAIGA_BUILD?: boolean }).TAIGA_BUILD === true;
++}
+diff --git a/src/core/dzenEmbed.ts b/src/core/dzenEmbed.ts
+new file mode 100644
+index 0000000..602e223
+--- /dev/null
++++ b/src/core/dzenEmbed.ts
+@@ -0,0 +1,51 @@
++import type { VideoData } from "@vot.js/core/types/client";
++import { VideoService } from "@vot.js/core/types/service";
++import { findConnectedContainerBySelector } from "./containerResolution";
++
++const ORIGIN = "https://dzen.ru";
++const PLAYER = '[class*="video-embed--video-external-skin__player-"]';
++const VIEWPORT = '[class*="video-embed--video-player__videoPlayer-"]';
++const AD = '[class*="video-embed--video-player__isAdVisible-"]';
++const TITLE = 'a[class*="video-embed--video-header-embed__title-"][href]';
++
++function isDzenEmbed(video: HTMLVideoElement): boolean {
++  const location = video.ownerDocument.location;
++  return location?.origin === ORIGIN && /^\/embed\/[^/]+\/?$/.test(location.pathname);
++}
++
++export function findDzenEmbedContainer(video: HTMLVideoElement): HTMLElement | null {
++  return isDzenEmbed(video) ? findConnectedContainerBySelector(video, PLAYER) : null;
++}
++
++export function dzenEmbedViewport(video: HTMLVideoElement): Element | null {
++  return isDzenEmbed(video) ? video.closest(VIEWPORT) : null;
++}
++
++export function isDzenEmbedAd(video: HTMLVideoElement): boolean {
++  return dzenEmbedViewport(video)?.matches(AD) === true;
++}
++
++export function dzenEmbedVideoData(
++  video: HTMLVideoElement,
++  container: HTMLElement,
++): VideoData | undefined {
++  if (!isDzenEmbed(video) || isDzenEmbedAd(video)) return;
++
++  let videoId: string | undefined;
++  for (const anchor of container.querySelectorAll<HTMLAnchorElement>(TITLE)) {
++    let url: URL;
++    try {
++      url = new URL(anchor.href);
++    } catch {
++      continue;
++    }
++    if (url.origin !== ORIGIN || url.username || url.password) continue;
++    const id = /^\/video\/watch\/([0-9a-f]{24})\/?$/i.exec(url.pathname)?.[1]?.toLowerCase();
++    if (!id) continue;
++    if (videoId && videoId !== id) return;
++    videoId = id;
++  }
++  if (videoId) {
++    return { url: `${ORIGIN}/video/watch/${videoId}`, videoId, host: VideoService.dzen };
++  }
++}
+diff --git a/src/core/taiga-provider-voice.ts b/src/core/taiga-provider-voice.ts
+new file mode 100644
+index 0000000..72eb578
+--- /dev/null
++++ b/src/core/taiga-provider-voice.ts
+@@ -0,0 +1,30 @@
++import type { YandexProvider } from "@vot.js/core/providers/yandex";
++import { VideoTranslationStatus } from "@vot.js/core/types/providers/yandex";
++import { VideoTranslationResponse } from "@vot.js/shared/protos";
++
++export function withConfirmedLiveVoices(Provider: typeof YandexProvider) {
++  return class extends Provider {
++    override async request<T = ArrayBuffer>(
++      ...args: Parameters<YandexProvider["request"]>
++    ) {
++      const response = await super.request<T>(...args);
++      if (args[0] !== this.paths.videoTranslation || !response.success) {
++        return response;
++      }
++      if (!(response.data instanceof ArrayBuffer)) {
++        throw new Error("Не удалось проверить режим озвучки в ответе Яндекса.");
++      }
++
++      // The upstream provider drops this flag when mapping the raw response.
++      const result = VideoTranslationResponse.decode(new Uint8Array(response.data));
++      const hasReadyAudio =
++        result.url &&
++        (result.status === VideoTranslationStatus.FINISHED ||
++          result.status === VideoTranslationStatus.PART_CONTENT);
++      if (hasReadyAudio && !result.isLivelyVoice) {
++        throw new Error("Яндекс не подтвердил живые голоса для этого видео.");
++      }
++      return response;
++    }
++  };
++}
+diff --git a/src/core/translationHandler.ts b/src/core/translationHandler.ts
+index 4106db8..9ebc8e4 100644
+--- a/src/core/translationHandler.ts
++++ b/src/core/translationHandler.ts
+@@ -5,6 +5,7 @@ import {
+   VideoTranslationStatus,
+ } from "@vot.js/core/types/providers/yandex";
+ import type { RequestLang, ResponseLang } from "@vot.js/shared/types/data";
++import { isTaigaBuild } from "../config/taiga";
+ import logger from "#utils/logger.ts";
+ import { AudioDownloader } from "../audioDownloader";
+ import { STREAM_TIMEOUT_MS } from "../audioDownloader/strategies/webAudioBridge";
+@@ -834,6 +835,14 @@ export class VOTTranslationHandler {
+       livelyVoiceAllowed &&
+       this.videoHandler.data?.useLivelyVoice !== false;
+ 
++    if (isTaigaBuild() && !hasAccountToken(this.videoHandler.data?.account)) {
++      throw new Error("Для живых голосов войди в аккаунт Яндекса через настройки перевода видео.");
++    }
++
++    if (isTaigaBuild() && !useLivelyVoice) {
++      throw new Error("Живые голоса Яндекса для этого видео недоступны. Обычная озвучка отключена в TAIGA.");
++    }
++
+     debug.log("[Translation] requesting translation from VOT client", {
+       videoId: videoData.videoId,
+       requestLang,
+@@ -880,13 +889,17 @@ export class VOTTranslationHandler {
+           return { response, useLivelyVoice, livelyDisabled };
+         }
+ 
++        if (isTaigaBuild()) {
++          throw new Error(getErrorMessage(response) || "Живые голоса Яндекса недоступны");
++        }
++
+         debug.warn("[Translation] lively voice unavailable in response", {
+           videoId: videoData.videoId,
+           useLivelyVoice,
+           ...summarizeTranslationResponse(response),
+         });
+       } catch (err) {
+-        if (!useLivelyVoice || !this.isLivelyVoiceUnavailableError(err)) {
++        if (isTaigaBuild() || !useLivelyVoice || !this.isLivelyVoiceUnavailableError(err)) {
+           throw err;
+         }
+ 
+diff --git a/src/core/videoLifecycleController.ts b/src/core/videoLifecycleController.ts
+index 27ecd35..c98f544 100644
+--- a/src/core/videoLifecycleController.ts
++++ b/src/core/videoLifecycleController.ts
+@@ -8,6 +8,7 @@ import type { VideoData } from "../types/videoHandler";
+ import debug from "../utils/debug";
+ import { containsCrossShadow } from "../utils/dom";
+ import { findConnectedContainerBySelector } from "./containerResolution";
++import { isDzenEmbedAd } from "./dzenEmbed";
+ import { hideLifecycleOverlay, resetAndHideLifecycle } from "./lifecycleShared";
+ 
+ export interface VideoLifecycleHost {
+@@ -162,7 +163,21 @@ export class VideoLifecycleController {
+     return video.parentElement ?? container;
+   }
+ 
++  private isEmbeddedAd(): boolean {
++    return this.host.site.host === "dzen" && isDzenEmbedAd(this.host.video);
++  }
++
+   async setCanPlay() {
++    if (this.isEmbeddedAd()) {
++      this.setCanPlayRequested = false;
++      this.invalidateActiveSession("Dzen embed switched to an ad");
++      resetAndHideLifecycle(
++        this.host,
++        this.host.uiManager.votOverlayView.overlayViewControls,
++        { clearVideoData: true, hideMenu: true },
++      );
++      return;
++    }
+     this.setCanPlayRequested = true;
+     if (this.setCanPlayLoopPromise !== undefined) {
+       const incomingSourceKey = this.getCurrentSourceKey();
+@@ -228,7 +243,7 @@ export class VideoLifecycleController {
+       return;
+     }
+ 
+-    if (this.getCurrentSourceKey() !== sourceKey) {
++    if (this.getCurrentSourceKey() !== sourceKey || this.isEmbeddedAd()) {
+       debug.log(
+         "[VideoLifecycle] discarded stale getVideoData result after source change",
+         { sourceKey },
+diff --git a/src/core/videoManager.ts b/src/core/videoManager.ts
+index 10d3373..7b3ac40 100644
+--- a/src/core/videoManager.ts
++++ b/src/core/videoManager.ts
+@@ -22,10 +22,11 @@ import { snapVolume01, volume01ToPercent } from "../utils/volume";
+ import type { VideoHandler } from "../VideoHandler";
+ import VOTLocalizedError from "../VOTLocalizedError";
+ import { normalizeMediaProxyHost } from "../videoHandler/modules/proxyShared";
++import { isTaigaPlayerMuted } from "../videoHandler/translationVolume";
++import { dzenEmbedVideoData, findDzenEmbedContainer } from "./dzenEmbed";
+ import { isExternalVolumeHost } from "./hostPolicies";
+ 
+ const FORCED_DETECTED_LANGUAGE_BY_HOST: Record<string, RequestLang> = {
+-  rutube: "ru",
+   "ok.ru": "ru",
+   mail_ru: "ru",
+   weverse: "ko",
+@@ -518,11 +519,17 @@ export class VOTVideoManager {
+   }
+ 
+   private async fetchRawVideoData() {
+-    const { site, data } = this.videoHandler;
++    const { site, data, video } = this.videoHandler;
+     try {
++      const embed = site.host === "dzen" ? findDzenEmbedContainer(video) : null;
++      if (embed) {
++        const embeddedVideo = dzenEmbedVideoData(video, embed);
++        if (!embeddedVideo) throw new Error("Dzen embed source is unavailable");
++        return embeddedVideo;
++      }
+       return await getVideoData(site, {
+         fetchFn: GM_fetch,
+-        video: this.videoHandler.video,
++        video,
+         language: localizationProvider.lang,
+         mediaProxy: normalizeMediaProxyHost(data?.mediaProxyHost),
+       });
+@@ -666,7 +673,7 @@ export class VOTVideoManager {
+ 
+   setVideoMuted(muted: boolean) {
+     if (this.videoHandler.video) {
+-      this.videoHandler.video.muted = muted;
++      this.videoHandler.video.muted = muted || isTaigaPlayerMuted(this.videoHandler.video);
+     }
+ 
+     return this;
+diff --git a/src/entrypoints/background.ts b/src/entrypoints/background.ts
+index 5735615..32ea9a7 100644
+--- a/src/entrypoints/background.ts
++++ b/src/entrypoints/background.ts
+@@ -1,4 +1,5 @@
+ import { defineBackground } from "wxt/utils/define-background";
++import { registerPrivateAuthRelay } from "../extension/background/auth-relay";
+ import debug from "../utils/debug";
+ import { preseedDnrRules } from "../extension/background/dnr-rules";
+ import { registerBackgroundNotifications } from "../extension/background/notifications";
+@@ -10,6 +11,7 @@ import { registerXhrPortListener } from "../extension/background/xhr-handler";
+ export default defineBackground({
+   type: "module",
+   main() {
++    registerPrivateAuthRelay();
+     registerBackgroundStorageBridge();
+     registerBackgroundTelemetryConsent();
+     registerBackgroundNotifications();
+diff --git a/src/entrypoints/content.content.ts b/src/entrypoints/content.content.ts
+index 4f800b1..c3e146a 100644
+--- a/src/entrypoints/content.content.ts
++++ b/src/entrypoints/content.content.ts
+@@ -18,7 +18,7 @@ export default defineContentScript({
+   matchAboutBlank: true,
+   matchOriginAsFallback: true,
+   runAt: "document_end",
+-  world: "MAIN",
++  world: "ISOLATED",
+   async main() {
+     // src/index.ts self-bootstraps on evaluation.
+     await import("../index");
+diff --git a/src/entrypoints/page-media.content.ts b/src/entrypoints/page-media.content.ts
+new file mode 100644
+index 0000000..9ac8f85
+--- /dev/null
++++ b/src/entrypoints/page-media.content.ts
+@@ -0,0 +1,23 @@
++import { defineContentScript } from "wxt/utils/define-content-script";
++import {
++  getAllMatches,
++  splitMatchesForOriginFallback,
++} from "../../vite/lib/extension/manifest-helpers";
++import { installPageMediaServer } from "../extension/page-media/server";
++import headers from "../headers.json";
++
++const { originFallbackMatches } = splitMatchesForOriginFallback(
++  getAllMatches(headers),
++);
++export default defineContentScript({
++  matches: originFallbackMatches,
++  excludeMatches: headers.exclude ?? [],
++  allFrames: true,
++  matchAboutBlank: true,
++  matchOriginAsFallback: true,
++  runAt: "document_start",
++  world: "MAIN",
++  main() {
++    installPageMediaServer();
++  },
++});
+diff --git a/src/entrypoints/prelude.content.ts b/src/entrypoints/prelude.content.ts
+index 1cdd425..88d15d8 100644
+--- a/src/entrypoints/prelude.content.ts
++++ b/src/entrypoints/prelude.content.ts
+@@ -19,9 +19,9 @@ export default defineContentScript({
+   matchAboutBlank: true,
+   matchOriginAsFallback: true,
+   runAt: "document_start",
+-  world: "MAIN",
++  world: "ISOLATED",
+   main() {
+-    // Synchronous: GM globals must exist before MAIN-world scripts run.
++    // Synchronous: private GM globals exist before the isolated app runs.
+     bootstrapExtensionPrelude();
+   },
+ });
+diff --git a/src/entrypoints/youtube-solver.sandbox/index.html b/src/entrypoints/youtube-solver.sandbox/index.html
+new file mode 100644
+index 0000000..847f8c3
+--- /dev/null
++++ b/src/entrypoints/youtube-solver.sandbox/index.html
+@@ -0,0 +1,2 @@
++<!doctype html>
++<html lang="en"><head><meta charset="UTF-8"><title>TAIGA playback computation</title><meta name="manifest.include" content="['chrome']"></head><body><script type="module" src="./main.ts"></script></body></html>
+diff --git a/src/entrypoints/youtube-solver.sandbox/main.ts b/src/entrypoints/youtube-solver.sandbox/main.ts
+new file mode 100644
+index 0000000..b91a7eb
+--- /dev/null
++++ b/src/entrypoints/youtube-solver.sandbox/main.ts
+@@ -0,0 +1,35 @@
++import {
++  assertApiFreeRealm,
++  solveSandboxChallenge,
++} from "../../extension/youtube-solver/sandbox";
++
++window.addEventListener("message", (event) => {
++  if (
++    event.source !== parent ||
++    event.data?.type !== "TAIGA_YOUTUBE_CHALLENGE" ||
++    typeof event.data.id !== "string" ||
++    event.data.id.length > 96 ||
++    event.ports.length !== 1
++  )
++    return;
++  const port = event.ports[0];
++  try {
++    assertApiFreeRealm();
++    port.postMessage({
++      id: event.data.id,
++      ok: true,
++      apiFree: true,
++      result: solveSandboxChallenge(event.data),
++    });
++  } catch {
++    // No exception text, code, input, cookie or credential leaves the sandbox.
++    let apiFree = false;
++    try {
++      assertApiFreeRealm();
++      apiFree = true;
++    } catch {}
++    port.postMessage({ id: event.data.id, ok: false, apiFree });
++  } finally {
++    port.close();
++  }
++});
+diff --git a/src/extension/background/auth-relay-core.ts b/src/extension/background/auth-relay-core.ts
+new file mode 100644
+index 0000000..20bf55d
+--- /dev/null
++++ b/src/extension/background/auth-relay-core.ts
+@@ -0,0 +1,158 @@
++import {
++  AUTH_CALLBACK,
++  AUTH_CANCEL,
++  AUTH_DELIVER,
++  AUTH_REGISTER,
++  AUTH_OPEN,
++  AUTH_NAVIGATE,
++  isAuthRequestURL,
++  isOAuthCallbackURL,
++  validAuthCode,
++  validAuthState,
++} from "../shared/auth-protocol";
++import { AUTH_SESSION_TTL } from "../../modules/auth/private-session";
++
++export type AuthOwner = {
++  state: string;
++  tabId: number;
++  frameId: number;
++  documentId?: string;
++  url: string;
++  expires: number;
++  popupTabId?: number;
++};
++type Sender = {
++  url?: string;
++  frameId?: number;
++  documentId?: string;
++  tab?: { id?: number; openerTabId?: number };
++};
++type Dependencies = {
++  openPopup: () => Promise<{ id?: number }>;
++  navigatePopup: (id: number, url: string) => Promise<unknown>;
++  closePopup: (id: number) => Promise<unknown>;
++  load: () => Promise<AuthOwner[]>;
++  save: (owners: AuthOwner[]) => Promise<void>;
++  getTab: (id: number) => Promise<{ url?: string }>;
++  deliver: (owner: AuthOwner, message: unknown) => Promise<unknown>;
++  now?: () => number;
++};
++
++export function createAuthRelay(deps: Dependencies) {
++  // Serialize registration/consumption across async runtime messages. Persist
++  // ownership in extension session storage so worker suspension is harmless.
++  let queue: Promise<unknown> = Promise.resolve();
++  return (message: any, sender: Sender): Promise<unknown> => {
++    const operation = async () => {
++      const now = deps.now?.() ?? Date.now();
++      const tabId = sender.tab?.id,
++        frameId = sender.frameId;
++      if (
++        !Number.isInteger(tabId) ||
++        !Number.isInteger(frameId) ||
++        !validAuthState(message?.state)
++      )
++        throw new Error("Invalid auth owner");
++      let owners = (await deps.load()).filter((owner) => owner.expires > now);
++      if (message.type === AUTH_REGISTER) {
++        if (!sender.url || !/^https?:\/\//.test(sender.url))
++          throw new Error("Invalid auth origin");
++        if (
++          owners.some(
++            (owner) =>
++              owner.state === message.state &&
++              (owner.tabId !== tabId ||
++                owner.frameId !== frameId ||
++                owner.documentId !== sender.documentId),
++          )
++        )
++          throw new Error("Auth state already owned");
++        owners = owners.filter(
++          (owner) => !(owner.tabId === tabId && owner.frameId === frameId),
++        );
++        if (owners.length >= 32)
++          throw new Error("Too many pending auth sessions");
++        owners.push({
++          state: message.state,
++          tabId: tabId!,
++          frameId: frameId!,
++          documentId: sender.documentId,
++          url: sender.url,
++          expires: now + AUTH_SESSION_TTL,
++        });
++        await deps.save(owners);
++        return { ok: true };
++      }
++      const owner = owners.find((owner) => owner.state === message.state);
++      if (!owner) throw new Error("Unknown or expired auth state");
++      if ([AUTH_CANCEL, AUTH_OPEN, AUTH_NAVIGATE].includes(message.type)) {
++        if (
++          owner.tabId !== tabId ||
++          owner.frameId !== frameId ||
++          owner.documentId !== sender.documentId
++        )
++          throw new Error("Wrong auth owner");
++        if (message.type === AUTH_CANCEL) {
++          await deps.save(owners.filter((item) => item !== owner));
++          if (owner.popupTabId !== undefined)
++            await deps.closePopup(owner.popupTabId).catch(() => {});
++          return { ok: true };
++        }
++        if (message.type === AUTH_OPEN) {
++          if (owner.popupTabId !== undefined)
++            throw new Error("Auth popup already reserved");
++          const popup = await deps.openPopup();
++          if (!Number.isInteger(popup.id) || popup.id === owner.tabId)
++            throw new Error("Invalid auth popup");
++          owner.popupTabId = popup.id;
++          await deps.save(owners);
++          return { ok: true };
++        }
++        if (
++          owner.popupTabId === undefined ||
++          !isAuthRequestURL(message.url, owner.state)
++        )
++          throw new Error("Invalid auth request");
++        await deps.navigatePopup(owner.popupTabId, message.url);
++        return { ok: true };
++      }
++      if (
++        message.type !== AUTH_CALLBACK ||
++        frameId !== 0 ||
++        !isOAuthCallbackURL(sender.url) ||
++        !validAuthCode(message.code)
++      )
++        throw new Error("Invalid auth callback");
++      const params = new URL(sender.url!).searchParams;
++      if (
++        params.get("state") !== message.state ||
++        params.get("code") !== message.code
++      )
++        throw new Error("Callback URL mismatch");
++      // CEF does not expose openerTabId for adopted native popups. Bind to
++      // the exact tab created privately by this worker instead of page claims.
++      if (
++        owner.popupTabId === undefined ||
++        tabId !== owner.popupTabId ||
++        tabId === owner.tabId
++      )
++        throw new Error("Wrong callback tab");
++      // Consume once before touching the owner or attempting delivery.
++      await deps.save(owners.filter((item) => item !== owner));
++      const tab = await deps.getTab(owner.tabId);
++      if (!owner.documentId && owner.frameId === 0 && tab.url !== owner.url)
++        throw new Error("Auth owner navigated");
++      const delivery = await deps.deliver(owner, {
++        type: AUTH_DELIVER,
++        data: { state: message.state, code: message.code },
++      });
++      if (!(delivery as { ok?: boolean })?.ok)
++        throw new Error("Auth owner did not acknowledge delivery");
++      await deps.closePopup(owner.popupTabId).catch(() => {});
++      return { ok: true };
++    };
++    const result = queue.then(operation);
++    queue = result.catch(() => {});
++    return result;
++  };
++}
+diff --git a/src/extension/background/auth-relay.ts b/src/extension/background/auth-relay.ts
+new file mode 100644
+index 0000000..f69b0db
+--- /dev/null
++++ b/src/extension/background/auth-relay.ts
+@@ -0,0 +1,49 @@
++import { browser } from "wxt/browser";
++import {
++  AUTH_CALLBACK,
++  AUTH_CANCEL,
++  AUTH_REGISTER,
++  AUTH_OPEN,
++  AUTH_NAVIGATE,
++} from "../shared/auth-protocol";
++import { createAuthRelay, type AuthOwner } from "./auth-relay-core";
++
++const SESSION_KEY = "taiga.vot.privateAuthOwners";
++export function registerPrivateAuthRelay(): void {
++  const handle = createAuthRelay({
++    openPopup: () => browser.tabs.create({ url: "about:blank", active: true }),
++    navigatePopup: (id, url) => browser.tabs.update(id, { url }),
++    closePopup: (id) => browser.tabs.remove(id),
++    load: async () =>
++      ((await browser.storage.session.get(SESSION_KEY))[
++        SESSION_KEY
++      ] as AuthOwner[]) ?? [],
++    save: (owners) => browser.storage.session.set({ [SESSION_KEY]: owners }),
++    getTab: (id) => browser.tabs.get(id),
++    deliver: (owner, message) =>
++      browser.tabs.sendMessage(owner.tabId, message, {
++        frameId: owner.frameId,
++        ...(owner.documentId ? { documentId: owner.documentId } : {}),
++      }),
++  });
++  browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
++    if (
++      ![
++        AUTH_REGISTER,
++        AUTH_CALLBACK,
++        AUTH_CANCEL,
++        AUTH_OPEN,
++        AUTH_NAVIGATE,
++      ].includes(message?.type)
++    )
++      return;
++    if (sender.id !== browser.runtime.id) {
++      sendResponse({ ok: false });
++      return;
++    }
++    void handle(message, sender).then(sendResponse, () =>
++      sendResponse({ ok: false }),
++    );
++    return true;
++  });
++}
+diff --git a/src/extension/background/reinject.ts b/src/extension/background/reinject.ts
+index 441405e..7dd4170 100644
+--- a/src/extension/background/reinject.ts
++++ b/src/extension/background/reinject.ts
+@@ -2,13 +2,14 @@ import { browser, type Browser } from "wxt/browser";
+ import type { ScriptPublicPath } from "wxt/utils/inject-script";
+ import debug from "../../utils/debug";
+ import { LIFECYCLE_PORT_NAME } from "../shared/constants";
++import { orderContentScripts } from "../shared/content-script-order";
+ 
+ /**
+  * Chromium does not inject manifest content scripts into tabs that were
+  * already open when the extension is installed/updated/reloaded. Those tabs
+  * keep orphaned scripts whose extension context is invalidated, so we
+- * re-inject every manifest content script (in manifest order: MAIN-world
+- * prelude before the ISOLATED bridge) into matching tabs.
++ * re-inject the page-owned media adapter first, then the private bridge and
++ * prelude, then the application into matching tabs.
+  */
+ 
+ type ManifestContentScript = NonNullable<
+@@ -66,8 +67,9 @@ async function injectIntoTab(tabId: number, entries: ManifestContentScript[]) {
+ }
+ 
+ async function reinjectContentScripts(): Promise<void> {
+-  const contentScripts: ManifestContentScript[] =
+-    browser.runtime.getManifest().content_scripts ?? [];
++  const contentScripts: ManifestContentScript[] = orderContentScripts(
++    browser.runtime.getManifest().content_scripts ?? [],
++  );
+ 
+   const plan = new Map<
+     number,
+diff --git a/src/extension/background/telemetry-guard.ts b/src/extension/background/telemetry-guard.ts
+index e0003fc..e8b4766 100644
+--- a/src/extension/background/telemetry-guard.ts
++++ b/src/extension/background/telemetry-guard.ts
+@@ -1,3 +1,4 @@
++import { isTaigaBuild } from "../../config/taiga";
+ import { browser } from "wxt/browser";
+ import { INGEST_HOST } from "../../modules/telemetry/event";
+ import { BG_MSG_TELEMETRY_CONSENT } from "../shared/constants";
+@@ -31,6 +32,7 @@ export async function hasTelemetryConsent(): Promise<boolean> {
+ 
+ /** Firefox only: error reports need the user's built-in data collection consent. */
+ export async function isTelemetryBlocked(url: string): Promise<boolean> {
++  if (isTaigaBuild()) return isIngestUrl(url);
+   if (!import.meta.env.FIREFOX || !isIngestUrl(url)) return false;
+   return !(await hasTelemetryConsent());
+ }
+diff --git a/src/extension/bridge/index.ts b/src/extension/bridge/index.ts
+index 1ceddc2..6efa932 100644
+--- a/src/extension/bridge/index.ts
++++ b/src/extension/bridge/index.ts
+@@ -12,7 +12,7 @@ import {
+   TYPE_XHR_START,
+ } from "../shared/constants";
+ import { browser } from "wxt/browser";
+-import { isSameWindowBridgeEvent, postToPage } from "../shared/transport";
++import { isSameWindowBridgeEvent, listenForBridgeMessages, postToPage } from "../shared/transport";
+ import {
+   assertExtensionContext,
+   isExtensionContextValid,
+@@ -185,8 +185,7 @@ function bootstrapExtensionBridge(): void {
+     failAllBridgeXhrs(reason);
+   });
+ 
+-  globalThis.addEventListener(
+-    "message",
++  listenForBridgeMessages(
+     (event) => {
+       void handlePageMessage(lifecycle, event);
+     },
+diff --git a/src/extension/bridge/lifecycle.ts b/src/extension/bridge/lifecycle.ts
+index c99b8db..e47bf9d 100644
+--- a/src/extension/bridge/lifecycle.ts
++++ b/src/extension/bridge/lifecycle.ts
+@@ -10,7 +10,8 @@ import {
+   TYPE_BRIDGE_PING,
+   TYPE_BRIDGE_READY,
+ } from "../shared/constants";
+-import { isSameWindowBridgeEvent, postToPage } from "../shared/transport";
++import { isSameWindowBridgeEvent, listenForBridgeMessages, postToPage } from "../shared/transport";
++import { usesPrivateBridge } from "../shared/private-bus";
+ import { browser } from "wxt/browser";
+ import { isContextInvalidatedError, lastErrorMessage } from "../shared/webext";
+ 
+@@ -243,17 +244,19 @@ export function createBridgeLifecycle(): BridgeLifecycle {
+     if (retireIfContextLost()) return;
+ 
+     const doc = globalThis.document;
+-    doc?.addEventListener(BRIDGE_TAKEOVER_EVENT, handleTakeover, { signal });
+-    globalThis.addEventListener("message", handlePing, { signal });
++    listenForBridgeMessages(handlePing, { signal });
+ 
+     // Retire bridges orphaned by a previous extension context in this frame.
+-    dispatchingOwnTakeover = true;
+-    try {
+-      doc?.dispatchEvent(
+-        new CustomEvent(BRIDGE_TAKEOVER_EVENT, { detail: { instanceId } }),
+-      );
+-    } finally {
+-      dispatchingOwnTakeover = false;
++    if (!usesPrivateBridge()) {
++      doc?.addEventListener(BRIDGE_TAKEOVER_EVENT, handleTakeover, { signal });
++      dispatchingOwnTakeover = true;
++      try {
++        doc?.dispatchEvent(
++          new CustomEvent(BRIDGE_TAKEOVER_EVENT, { detail: { instanceId } }),
++        );
++      } finally {
++        dispatchingOwnTakeover = false;
++      }
+     }
+ 
+     connectLifecyclePort();
+diff --git a/src/extension/page-media/client.ts b/src/extension/page-media/client.ts
+new file mode 100644
+index 0000000..c7c5a5e
+--- /dev/null
++++ b/src/extension/page-media/client.ts
+@@ -0,0 +1,267 @@
++import { usesPrivateBridge } from "../shared/private-bus";
++import {
++  MEDIA_REQUEST,
++  MEDIA_RESPONSE,
++  MEDIA_ROOTS,
++  MAX_MEDIA_REQUEST,
++  MAX_MEDIA_RESPONSE,
++  YOUTUBE_METHODS,
++  YOUTUBE_PROPERTIES,
++  forbiddenKey,
++} from "./protocol";
++
++function parsePageJSON(raw: string): any {
++  return JSON.parse(raw, (key, value) => {
++    if (forbiddenKey(key)) throw new Error("Reserved media key");
++    return value;
++  });
++}
++
++function trackFacade(track: any): any {
++  if (!track || typeof track !== "object") return track;
++  return {
++    ...track,
++    getLanguageInfo: () => track.languageInfo,
++    ...(track.wM
++      ? {
++          wM: {
++            ...track.wM,
++            getId: () => track.wM.id,
++            getName: () => track.wM.name,
++          },
++        }
++      : {}),
++  };
++}
++
++let sequence = 0;
++function requestMedia(request: Record<string, unknown>): unknown {
++  const id = `${Date.now().toString(36)}_${++sequence}`;
++  let result: unknown;
++  const receive = (event: Event) => {
++    const raw = (event as CustomEvent).detail;
++    if (typeof raw !== "string" || raw.length > MAX_MEDIA_RESPONSE + 4096)
++      return;
++    try {
++      const reply = parsePageJSON(raw);
++      if (reply.id === id && reply.ok && typeof reply.payload === "string")
++        result = parsePageJSON(reply.payload) ?? undefined;
++    } catch {}
++  };
++  const raw = JSON.stringify({ ...request, id });
++  if (raw.length > MAX_MEDIA_REQUEST) return undefined;
++  document.addEventListener(MEDIA_RESPONSE, receive);
++  try {
++    document.dispatchEvent(new CustomEvent(MEDIA_REQUEST, { detail: raw }));
++  } finally {
++    document.removeEventListener(MEDIA_RESPONSE, receive);
++  }
++  return result;
++}
++
++function requestMediaAsync(
++  request: Record<string, unknown>,
++  timeout = 5000,
++  signal?: AbortSignal,
++): Promise<unknown> {
++  signal?.throwIfAborted();
++  const id = `${Date.now().toString(36)}_${++sequence}`;
++  return new Promise((resolve, reject) => {
++    const cleanup = () => {
++      clearTimeout(timer);
++      signal?.removeEventListener("abort", abort);
++      document.removeEventListener(MEDIA_RESPONSE, receive);
++    };
++    const finish = (value: unknown) => {
++      cleanup();
++      resolve(value);
++    };
++    const abort = () => {
++      cleanup();
++      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
++    };
++    const receive = (event: Event) => {
++      const raw = (event as CustomEvent).detail;
++      if (typeof raw !== "string" || raw.length > MAX_MEDIA_RESPONSE + 4096)
++        return;
++      try {
++        const reply = parsePageJSON(raw);
++        if (reply.id === id)
++          finish(reply.ok ? parsePageJSON(reply.payload) : undefined);
++      } catch {}
++    };
++    const timer = setTimeout(() => finish(undefined), timeout);
++    signal?.addEventListener("abort", abort, { once: true });
++    document.addEventListener(MEDIA_RESPONSE, receive);
++    const raw = JSON.stringify({ ...request, id });
++    if (raw.length > MAX_MEDIA_REQUEST) {
++      finish(undefined);
++      return;
++    }
++    document.dispatchEvent(new CustomEvent(MEDIA_REQUEST, { detail: raw }));
++  });
++}
++
++function telegramUsername(peer: unknown): Promise<unknown> {
++  return requestMediaAsync({ op: "telegramUsername", peer });
++}
++export async function requestPagePoToken(
++  binding: string,
++  signal: AbortSignal,
++): Promise<string | undefined> {
++  const value = await requestMediaAsync(
++    { op: "youtubePoToken", binding },
++    8000,
++    signal,
++  );
++  return typeof value === "string" && value.length <= 4096 ? value : undefined;
++}
++
++function videojsFacade(snapshots: any[]): unknown {
++  const players = Object.fromEntries(
++    snapshots
++      .filter((p) => typeof p.id === "string")
++      .map((p) => [
++        p.id,
++        {
++          id: () => p.id,
++          el: () => document.getElementById(p.id),
++          duration: () => p.duration,
++          currentSources: () => p.sources,
++          getCache: () => ({ sources: p.sources }),
++          options_: p.options,
++        },
++      ]),
++  );
++  return {
++    players,
++    getPlayers: () => players,
++    getPlayer: (id: string | Element) => {
++      const key =
++        typeof id === "string" ? id : id.id.replace(/_html5_api$/, "");
++      return players[key];
++    },
++  };
++}
++
++function jwplayerFacade(id?: string): unknown {
++  const p: any = requestMedia({ op: "jwplayer", id });
++  if (!p) return undefined;
++  return {
++    getPlaylistItem: () => p.item,
++    getPlaylist: () => p.playlist,
++    getPlaylistIndex: () => p.index,
++    getDuration: () => p.duration,
++    getCaptionsList: () => p.captions,
++  };
++}
++
++function plyrFacade(p: any, element?: Element): any {
++  if (!p) return undefined;
++  return {
++    ...p,
++    elements: { container: element?.closest(".plyr") },
++    ...(p.manifest ? { getManifest: () => p.manifest } : {}),
++  };
++}
++
++export function installPageMediaFacade(): void {
++  if (!usesPrivateBridge()) return;
++  const root = globalThis as any;
++  const boot = Symbol.for("taiga.vot.pageMediaFacade");
++  if (root[boot]) return;
++  root[boot] = true;
++  for (const name of MEDIA_ROOTS) {
++    Object.defineProperty(root, name, {
++      configurable: true,
++      get: () => {
++        const data: any = requestMedia({ op: "snapshot", root: name });
++        if (data == null) return undefined;
++        if (name === "videojs") return videojsFacade(data);
++        if (name === "jwplayer") return data ? jwplayerFacade : undefined;
++        if (name === "Videoview")
++          return {
++            getPlayerObject: () =>
++              data.vars ? { vars: data.vars } : undefined,
++          };
++        if (name === "appMediaViewer")
++          return {
++            ...data,
++            managers: {
++              appPeersManager: { getPeerUsername: telegramUsername },
++            },
++          };
++        if (name === "player")
++          return plyrFacade(
++            data,
++            document.querySelector("video, audio") ?? undefined,
++          );
++        if (name === "ytcfg")
++          return {
++            ...data,
++            get: (key: string) =>
++              Object.hasOwn(data.data_ ?? {}, key)
++                ? data.data_[key]
++                : undefined,
++          };
++        return data;
++      },
++    });
++  }
++  for (const method of YOUTUBE_METHODS) {
++    Object.defineProperty(HTMLElement.prototype, method, {
++      configurable: true,
++      get(this: HTMLElement) {
++        const selector =
++          this.id === "movie_player"
++            ? "#movie_player"
++            : this.id === "shorts-player"
++              ? "#shorts-player"
++              : undefined;
++        if (!selector || !requestMedia({ op: "youtubeHas", selector, method }))
++          return undefined;
++        return (...args: unknown[]) => {
++          const result = requestMedia({
++            op: "youtube",
++            selector,
++            method,
++            args,
++          });
++          if (method === "getAudioTrack") return trackFacade(result);
++          if (
++            method === "getAudioTrackList" ||
++            method === "getAvailableAudioTracks"
++          )
++            return Array.isArray(result)
++              ? result.map(trackFacade)
++              : trackFacade(result);
++          return result;
++        };
++      },
++    });
++  }
++  for (const property of YOUTUBE_PROPERTIES) {
++    Object.defineProperty(HTMLElement.prototype, property, {
++      configurable: true,
++      get(this: HTMLElement) {
++        const selector =
++          this.id === "movie_player"
++            ? "#movie_player"
++            : this.id === "shorts-player"
++              ? "#shorts-player"
++              : undefined;
++        return selector
++          ? requestMedia({ op: "youtubeProperty", selector, property })
++          : undefined;
++      },
++    });
++  }
++  Object.defineProperty(HTMLMediaElement.prototype, "plyr", {
++    configurable: true,
++    get(this: HTMLMediaElement) {
++      if (this !== document.querySelector("video, audio, .plyr video"))
++        return undefined;
++      return plyrFacade(requestMedia({ op: "plyr" }), this);
++    },
++  });
++}
+diff --git a/src/extension/page-media/po-token.ts b/src/extension/page-media/po-token.ts
+new file mode 100644
+index 0000000..d513eb0
+--- /dev/null
++++ b/src/extension/page-media/po-token.ts
+@@ -0,0 +1,50 @@
++/** Page-owned YouTube playback attestation, never VOT account credentials. */
++export async function mintPageOwnedPoToken(
++  page: Record<string, any>,
++  binding: unknown,
++): Promise<string | undefined> {
++  if (
++    !/(^|\.)youtube\.com$/.test(page.location?.hostname ?? "") ||
++    typeof binding !== "string" ||
++    !/^[\x20-\x7e]{1,1024}$/.test(binding)
++  )
++    throw new Error("Invalid YouTube playback binding");
++  const keys = Object.getOwnPropertyNames(page)
++    .filter((key) => key === "bevasrsg" || key.startsWith("havuokmhhs-"))
++    .slice(0, 16);
++  const expires = Date.now() + 7000;
++  for (const key of keys) {
++    const provider = page[key]?.bevasrs;
++    if (typeof provider?.wpc !== "function") continue;
++    for (let attempt = 0; attempt < 10 && Date.now() < expires; attempt++) {
++      let timeout: number | undefined;
++      try {
++        const token = await Promise.race([
++          Promise.resolve(provider.wpc.call(provider)).then((minter) =>
++            minter?.mws?.({ c: binding, mc: false, me: false }),
++          ),
++          new Promise<undefined>((resolve) => {
++            timeout = setTimeout(resolve, Math.max(0, expires - Date.now()));
++          }),
++        ]);
++        if (
++          typeof token === "string" &&
++          token.length > 0 &&
++          token.length <= 4096
++        )
++          return token;
++      } catch (error) {
++        if (
++          !(error instanceof Error) ||
++          !error.message.includes("SDF:notready")
++        )
++          break;
++      } finally {
++        clearTimeout(timeout);
++      }
++      if (Date.now() < expires)
++        await new Promise((resolve) => setTimeout(resolve, 500));
++    }
++  }
++  return undefined;
++}
+diff --git a/src/extension/page-media/protocol.ts b/src/extension/page-media/protocol.ts
+new file mode 100644
+index 0000000..6ab1542
+--- /dev/null
++++ b/src/extension/page-media/protocol.ts
+@@ -0,0 +1,58 @@
++// Public page-owned metadata only. These event names confer no authority.
++export const MEDIA_REQUEST = "taiga-vot:media-request";
++export const MEDIA_RESPONSE = "taiga-vot:media-response";
++export const MAX_MEDIA_REQUEST = 16 * 1024;
++export const MAX_MEDIA_RESPONSE = 512 * 1024;
++export const MEDIA_ROOTS = [
++  "yt",
++  "ytcfg",
++  "ytInitialPlayerResponse",
++  "playerConfig",
++  "player",
++  "App",
++  "EP",
++  "Videoview",
++  "appMediaViewer",
++  "flashvars",
++  "__initialState",
++  "course_id",
++  "coursera",
++  "lessons",
++  "videojs",
++  "jwplayer",
++  "SENTRY_RELEASE",
++] as const;
++export const YOUTUBE_METHODS = [
++  "getVideoData",
++  "getDuration",
++  "getPlayerResponse",
++  "getProgressState",
++  "getAudioTrack",
++  "getAudioTrackList",
++  "getAvailableAudioTracks",
++  "getVolume",
++  "isMuted",
++  "getPlayerState",
++  "getPlaybackRate",
++  "getPlaybackQuality",
++  "getVideoUrl",
++  "getOption",
++  "seekTo",
++  "setPlaybackRate",
++  "setVolume",
++  "mute",
++  "unMute",
++  "playVideo",
++  "pauseVideo",
++  "setAudioTrack",
++] as const;
++export const YOUTUBE_PROPERTIES = [
++  "playerData",
++  "playerResponse",
++  "playerConfig",
++  "audioTracks",
++  "tracklist",
++  "config",
++] as const;
++export const forbiddenKey = (key: string) =>
++  ["__proto__", "prototype", "constructor"].includes(key);
+diff --git a/src/extension/page-media/server.ts b/src/extension/page-media/server.ts
+new file mode 100644
+index 0000000..5cb67c0
+--- /dev/null
++++ b/src/extension/page-media/server.ts
+@@ -0,0 +1,342 @@
++import {
++  MEDIA_REQUEST,
++  MEDIA_RESPONSE,
++  MEDIA_ROOTS,
++  MAX_MEDIA_REQUEST,
++  MAX_MEDIA_RESPONSE,
++  YOUTUBE_METHODS,
++  YOUTUBE_PROPERTIES,
++  forbiddenKey,
++} from "./protocol";
++import { mintPageOwnedPoToken } from "./po-token";
++
++type Page = Record<string, any>;
++const pick = (value: any, keys: readonly string[]) =>
++  value == null
++    ? undefined
++    : Object.fromEntries(
++        keys
++          .filter((key) => value[key] !== undefined)
++          .map((key) => [key, value[key]]),
++      );
++
++// Never stringify functions, invoke toJSON, or transfer page object references.
++// The budget also bounds intermediate allocations and traversal work.
++export function encodeMediaValue(value: unknown): string {
++  const seen = new WeakSet<object>();
++  let nodes = 0,
++    chars = 0;
++  function clone(v: any, depth = 0): any {
++    if (++nodes > 20000 || depth > 24)
++      throw new Error("Media metadata too complex");
++    if (v == null || typeof v === "boolean") return v;
++    if (typeof v === "number") return Number.isFinite(v) ? v : null;
++    if (typeof v === "string") {
++      chars += v.length;
++      if (chars > MAX_MEDIA_RESPONSE)
++        throw new Error("Media metadata too large");
++      return v;
++    }
++    if (typeof v !== "object") return undefined;
++    if (seen.has(v)) throw new Error("Cyclic media metadata");
++    seen.add(v);
++    const result: any = Array.isArray(v) ? [] : Object.create(null);
++    const keys = Object.keys(v);
++    if (keys.length > 20000) throw new Error("Media metadata too complex");
++    for (const key of keys) {
++      if (forbiddenKey(key)) throw new Error("Reserved metadata key");
++      // Only own data fields: no getters/DOM objects/hidden page functions.
++      const descriptor = Object.getOwnPropertyDescriptor(v, key);
++      if (!descriptor || !("value" in descriptor)) continue;
++      if (
++        /^(?:password|authorization|cookie|access_token|refresh_token)$/i.test(
++          key,
++        )
++      )
++        continue;
++      const child = clone(descriptor.value, depth + 1);
++      if (child !== undefined) result[key] = child;
++    }
++    seen.delete(v);
++    return result;
++  }
++  const encoded = JSON.stringify(clone(value)) ?? "null";
++  if (new TextEncoder().encode(encoded).length > MAX_MEDIA_RESPONSE)
++    throw new Error("Media metadata too large");
++  return encoded;
++}
++
++function trackSnapshot(track: any): any {
++  if (!track || typeof track !== "object") return track;
++  const identity = track.wM;
++  return {
++    ...track,
++    languageInfo:
++      typeof track.getLanguageInfo === "function"
++        ? pick(track.getLanguageInfo(), ["id", "name", "displayName"])
++        : track.languageInfo,
++    ...(identity
++      ? {
++          wM: {
++            ...identity,
++            id:
++              typeof identity.getId === "function"
++                ? identity.getId()
++                : identity.id,
++            name:
++              typeof identity.getName === "function"
++                ? identity.getName()
++                : identity.name,
++          },
++        }
++      : {}),
++  };
++}
++
++function plyrSnapshot(player: any): any {
++  if (!player) return undefined;
++  return {
++    media: Boolean(player.media),
++    duration: player.duration,
++    source: player.source,
++    config: pick(player.config, [
++      "tracks",
++      "url",
++      "duration",
++      "lang",
++      "isLive",
++      "vid",
++    ]),
++  };
++}
++
++function snapshot(root: string, page: Page): unknown {
++  const value = page[root];
++  if (value == null) return undefined;
++  switch (root) {
++    case "SENTRY_RELEASE":
++      return pick(value, ["id"]);
++    case "yt":
++      return { config_: value.config_ };
++    case "ytcfg":
++      return { data_: value.data_ ?? value };
++    case "playerConfig":
++      return {
++        video: pick(value.video, ["title", "duration"]),
++        request: pick(value.request, ["files", "text_tracks"]),
++      };
++    case "player":
++      return { ...plyrSnapshot(value), manifest: value.getManifest?.() };
++    case "App":
++      return {
++        context: {
++          dispatcher: {
++            stores: {
++              CourseStore: pick(
++                value.context?.dispatcher?.stores?.CourseStore,
++                ["courseId"],
++              ),
++            },
++          },
++        },
++      };
++    case "EP":
++      return { video: { player: pick(value.video?.player, ["hash"]) } };
++    case "Videoview":
++      return {
++        vars: pick(value.getPlayerObject?.call(undefined)?.vars, [
++          "description",
++          "duration",
++          "md_title",
++          "subs",
++        ]),
++      };
++    case "appMediaViewer":
++      return {
++        live: value.live,
++        target: {
++          message: pick(value.target?.message, [
++            "peer_id",
++            "media",
++            "mid",
++            "peerId",
++          ]),
++        },
++      };
++    case "coursera":
++      return {
++        courseId:
++          typeof value.courseId === "function"
++            ? value.courseId()
++            : value.courseId,
++      };
++    case "videojs": {
++      const players =
++        typeof value.getPlayers === "function"
++          ? value.getPlayers()
++          : value.players;
++      const list = Object.values(players ?? {});
++      const video = page.document?.querySelector(
++        "video.vjs-tech, video[id$='_html5_api'], video[src], video",
++      );
++      if (typeof value.getPlayer === "function" && video) {
++        const primary =
++          value.getPlayer(video.id?.replace(/_html5_api$/, "")) ??
++          value.getPlayer(video);
++        if (primary && !list.includes(primary)) list.unshift(primary);
++      }
++      return list.slice(0, 64).map((p: any) => ({
++        id: p.id?.(),
++        duration: p.duration?.(),
++        sources: p.currentSources?.() ?? p.getCache?.()?.sources,
++        options: pick(p.options_, [
++          "courseId",
++          "itemId",
++          "videoId",
++          "sources",
++          "tracks",
++        ]),
++      }));
++    }
++    case "jwplayer":
++      return typeof value === "function";
++    default:
++      return value;
++  }
++}
++
++export function executeMediaRequest(
++  request: any,
++  page: Page = globalThis,
++): unknown {
++  if (!request || typeof request !== "object")
++    throw new Error("Invalid media request");
++  const { op } = request;
++  if (op === "snapshot") {
++    if (!(MEDIA_ROOTS as readonly string[]).includes(request.root))
++      throw new Error("Unknown media root");
++    return snapshot(request.root, page);
++  }
++  if (op === "youtube" || op === "youtubeHas" || op === "youtubeProperty") {
++    if (!["#movie_player", "#shorts-player"].includes(request.selector))
++      throw new Error("Unknown player selector");
++    const player = page.document.querySelector(request.selector);
++    if (op === "youtubeProperty") {
++      if (!(YOUTUBE_PROPERTIES as readonly string[]).includes(request.property))
++        throw new Error("Unknown player property");
++      return player?.[request.property];
++    }
++    if (!(YOUTUBE_METHODS as readonly string[]).includes(request.method))
++      throw new Error("Unknown player method");
++    const method = player?.[request.method];
++    if (op === "youtubeHas") return typeof method === "function";
++    const args = request.args;
++    if (
++      !Array.isArray(args) ||
++      args.length > 4 ||
++      JSON.stringify(args)?.length > MAX_MEDIA_REQUEST ||
++      args.some((a) => typeof a === "function" || typeof a === "symbol")
++    )
++      throw new Error("Invalid player arguments");
++    encodeMediaValue(args);
++    if (typeof method !== "function") return undefined;
++    if (request.method === "setAudioTrack") {
++      // JSON snapshots cannot stand in for the player's class instances.
++      const id = args[0]?.wM?.id;
++      const actual = player
++        .getAvailableAudioTracks?.()
++        .find((t: any) => trackSnapshot(t)?.wM?.id === id);
++      if (!actual || typeof id !== "string")
++        throw new Error("Unknown audio track");
++      return method.call(player, actual);
++    }
++    const result = method.apply(player, args);
++    return [
++      "getAudioTrack",
++      "getAudioTrackList",
++      "getAvailableAudioTracks",
++    ].includes(request.method)
++      ? Array.isArray(result)
++        ? result.map(trackSnapshot)
++        : trackSnapshot(result)
++      : result;
++  }
++  if (op === "jwplayer") {
++    if (
++      request.id != null &&
++      (typeof request.id !== "string" || request.id.length > 256)
++    )
++      throw new Error("Invalid player id");
++    const player =
++      typeof page.jwplayer === "function"
++        ? page.jwplayer(request.id)
++        : undefined;
++    return player
++      ? {
++          item: player.getPlaylistItem?.(),
++          playlist: player.getPlaylist?.(),
++          index: player.getPlaylistIndex?.(),
++          duration: player.getDuration?.(),
++          captions: player.getCaptionsList?.(),
++        }
++      : undefined;
++  }
++  if (op === "plyr") {
++    const video = page.document.querySelector("video, audio, .plyr video");
++    return plyrSnapshot(video?.plyr);
++  }
++  if (op === "telegramUsername") {
++    const viewer = page.appMediaViewer;
++    const peer = viewer?.target?.message?.peerId;
++    if (request.peer !== peer) throw new Error("Unknown media peer");
++    return viewer?.managers?.appPeersManager?.getPeerUsername(peer);
++  }
++  if (op === "youtubePoToken")
++    return mintPageOwnedPoToken(page, request.binding);
++  throw new Error("Unknown media operation");
++}
++
++export function installPageMediaServer(page: Page = globalThis): void {
++  const key = Symbol.for("taiga.vot.pageMediaServer");
++  if ((page as any)[key]) return;
++  (page as any)[key] = true;
++  document.addEventListener(MEDIA_REQUEST, (event: Event) => {
++    const raw = (event as CustomEvent).detail;
++    if (
++      typeof raw !== "string" ||
++      new TextEncoder().encode(raw).length > MAX_MEDIA_REQUEST
++    )
++      return;
++    let request: any;
++    const respond = (value: unknown, ok = true) => {
++      try {
++        const payload = encodeMediaValue(value);
++        const reply = JSON.stringify({ id: request.id, ok, payload });
++        if (new TextEncoder().encode(reply).length > MAX_MEDIA_RESPONSE)
++          throw new Error("Media reply too large");
++        document.dispatchEvent(
++          new CustomEvent(MEDIA_RESPONSE, { detail: reply }),
++        );
++      } catch {
++        document.dispatchEvent(
++          new CustomEvent(MEDIA_RESPONSE, {
++            detail: JSON.stringify({ id: request.id, ok: false }),
++          }),
++        );
++      }
++    };
++    try {
++      request = JSON.parse(raw);
++      if (typeof request.id !== "string" || request.id.length > 96) return;
++      const result = executeMediaRequest(request, page);
++      if (request.op === "telegramUsername" || request.op === "youtubePoToken")
++        Promise.resolve(result).then(
++          (value) => respond(value),
++          () => respond(null, false),
++        );
++      else respond(result);
++    } catch {
++      if (request?.id) respond(null, false);
++    }
++  });
++}
+diff --git a/src/extension/prelude/bridge-client.ts b/src/extension/prelude/bridge-client.ts
+index 99bf136..fb4b55b 100644
+--- a/src/extension/prelude/bridge-client.ts
++++ b/src/extension/prelude/bridge-client.ts
+@@ -6,7 +6,7 @@ import {
+   TYPE_BRIDGE_PING,
+   TYPE_BRIDGE_READY,
+ } from "../shared/constants";
+-import { isSameWindowBridgeEvent, postToPage } from "../shared/transport";
++import { isSameWindowBridgeEvent, listenForBridgeMessages, postToPage } from "../shared/transport";
+ 
+ /**
+  * MAIN-world view of the isolated-world bridge lifecycle.
+@@ -156,7 +156,7 @@ export function installBridgeClient(): void {
+   if (installed) return;
+   installed = true;
+ 
+-  globalThis.addEventListener("message", (event: MessageEvent) => {
++  listenForBridgeMessages((event: MessageEvent) => {
+     if (!isSameWindowBridgeEvent(event)) return;
+     const data = event.data;
+     if (!isOurMessage(data)) return;
+diff --git a/src/extension/prelude/index.ts b/src/extension/prelude/index.ts
+index c9a2691..1bcb44d 100644
+--- a/src/extension/prelude/index.ts
++++ b/src/extension/prelude/index.ts
+@@ -1,4 +1,5 @@
+ import debug from "../../utils/debug";
++import { installPageMediaFacade } from "../page-media/client";
+ import type { AnyObject } from "../shared/constants";
+ import { installPageGmPolyfills, request } from "./gm-polyfills";
+ import { wireMessageHandlers } from "./message-handlers";
+@@ -34,6 +35,7 @@ export function installPreludeSynchronous(): void {
+ 
+   preludeGlobal[PRELUDE_BOOT_KEY] = true;
+ 
++  installPageMediaFacade();
+   installPageGmPolyfills();
+   wireMessageHandlers();
+ }
+diff --git a/src/extension/prelude/message-handlers.ts b/src/extension/prelude/message-handlers.ts
+index 6b3d2fa..6927b96 100644
+--- a/src/extension/prelude/message-handlers.ts
++++ b/src/extension/prelude/message-handlers.ts
+@@ -7,7 +7,7 @@ import {
+   TYPE_XHR_ACK,
+   TYPE_XHR_EVENT,
+ } from "../shared/constants";
+-import { isSameWindowBridgeEvent } from "../shared/transport";
++import { isSameWindowBridgeEvent, listenForBridgeMessages } from "../shared/transport";
+ import { callXhrCallback } from "../shared/utils";
+ import { installBridgeClient, isBridgeRestartError } from "./bridge-client";
+ import {
+@@ -20,7 +20,7 @@ import {
+ 
+ export function wireMessageHandlers(): void {
+   installBridgeClient();
+-  globalThis.addEventListener("message", (event) => {
++  listenForBridgeMessages((event) => {
+     if (!isSameWindowBridgeEvent(event)) return;
+     const data = event.data;
+     if (!isOurMessage(data)) return;
+diff --git a/src/extension/shared/auth-protocol.ts b/src/extension/shared/auth-protocol.ts
+new file mode 100644
+index 0000000..bf0873d
+--- /dev/null
++++ b/src/extension/shared/auth-protocol.ts
+@@ -0,0 +1,53 @@
++import {
++  YANDEX_AUTH_CLIENT_ID,
++  YANDEX_AUTH_REDIRECT_URI,
++  YANDEX_AUTH_URL,
++} from "../../modules/auth/consts";
++export const AUTH_OPEN = "TAIGA_VOT_AUTH_OPEN";
++export const AUTH_NAVIGATE = "TAIGA_VOT_AUTH_NAVIGATE";
++export const AUTH_REGISTER = "TAIGA_VOT_AUTH_REGISTER";
++export const AUTH_CALLBACK = "TAIGA_VOT_AUTH_CALLBACK";
++export const AUTH_DELIVER = "TAIGA_VOT_AUTH_DELIVER";
++export const AUTH_CANCEL = "TAIGA_VOT_AUTH_CANCEL";
++export function isOAuthCallbackURL(raw: unknown): boolean {
++  if (typeof raw !== "string") return false;
++  try {
++    const url = new URL(raw);
++    return (
++      url.origin === "https://oauth.yandex.ru" &&
++      url.pathname === "/verification_code" &&
++      !url.username &&
++      !url.password
++    );
++  } catch {
++    return false;
++  }
++}
++export function validAuthState(value: unknown): value is string {
++  return typeof value === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value);
++}
++export function validAuthCode(value: unknown): value is string {
++  return typeof value === "string" && /^[A-Za-z0-9_-]{1,2048}$/.test(value);
++}
++
++export function isAuthRequestURL(raw: unknown, state: string): raw is string {
++  if (typeof raw !== "string" || raw.length > 4096) return false;
++  try {
++    const url = new URL(raw),
++      params = url.searchParams;
++    return (
++      url.origin + url.pathname === YANDEX_AUTH_URL &&
++      !url.username &&
++      !url.password &&
++      !url.hash &&
++      params.get("state") === state &&
++      params.get("client_id") === YANDEX_AUTH_CLIENT_ID &&
++      params.get("redirect_uri") === YANDEX_AUTH_REDIRECT_URI &&
++      params.get("response_type") === "code" &&
++      params.get("code_challenge_method") === "S256" &&
++      /^[A-Za-z0-9_-]{43}$/.test(params.get("code_challenge") ?? "")
++    );
++  } catch {
++    return false;
++  }
++}
+diff --git a/src/extension/shared/content-script-order.ts b/src/extension/shared/content-script-order.ts
+new file mode 100644
+index 0000000..4270dc1
+--- /dev/null
++++ b/src/extension/shared/content-script-order.ts
+@@ -0,0 +1,15 @@
++type Script = { js?: string[]; run_at?: string };
++/** The page-owned adapter must exist before an already-open tab boots VOT. */
++export function orderContentScripts<T extends Script>(
++  entries: readonly T[],
++): T[] {
++  const priority = (entry: Script) =>
++    entry.js?.some(
++      (file) => file.replace(/^\//, "") === "content-scripts/page-media.js",
++    )
++      ? 0
++      : entry.run_at === "document_start"
++        ? 1
++        : 2;
++  return [...entries].sort((a, b) => priority(a) - priority(b));
++}
+diff --git a/src/extension/shared/private-bus.ts b/src/extension/shared/private-bus.ts
+new file mode 100644
+index 0000000..70259de
+--- /dev/null
++++ b/src/extension/shared/private-bus.ts
+@@ -0,0 +1,41 @@
++import { isTaigaBuild } from "../../config/taiga";
++
++type PrivateBridgeState = {
++  target: EventTarget;
++  events: WeakSet<Event>;
++};
++
++// The name is public; the extension's isolated JS world is the boundary.
++// Separate content-script bundles share this state without DOM/page messages.
++const PRIVATE_BUS = Symbol.for("taiga.vot.privateBridge");
++
++export function usesPrivateBridge(): boolean {
++  return isTaigaBuild() && typeof IS_EXTENSION !== "undefined" && IS_EXTENSION;
++}
++
++function state(): PrivateBridgeState {
++  const root = globalThis as typeof globalThis & {
++    [PRIVATE_BUS]?: PrivateBridgeState;
++  };
++  if (!root[PRIVATE_BUS]) {
++    Object.defineProperty(root, PRIVATE_BUS, {
++      value: { target: new EventTarget(), events: new WeakSet<Event>() },
++    });
++  }
++  return root[PRIVATE_BUS]!;
++}
++
++export function privateBridgeTarget(): EventTarget {
++  return state().target;
++}
++
++export function emitPrivateBridgeMessage(data: unknown): void {
++  const bus = state();
++  const event = new MessageEvent("message", { data });
++  bus.events.add(event);
++  bus.target.dispatchEvent(event);
++}
++
++export function isPrivateBridgeEvent(event: Event): boolean {
++  return state().events.has(event);
++}
+diff --git a/src/extension/shared/transport.ts b/src/extension/shared/transport.ts
+index f878b15..38c66bc 100644
+--- a/src/extension/shared/transport.ts
++++ b/src/extension/shared/transport.ts
+@@ -1,4 +1,10 @@
+ import { type AnyObject, MARK, TYPE_XHR_EVENT } from "./constants";
++import {
++  emitPrivateBridgeMessage,
++  isPrivateBridgeEvent,
++  privateBridgeTarget,
++  usesPrivateBridge,
++} from "./private-bus";
+ 
+ type BridgeMarkedMessage = AnyObject & { [MARK]: true };
+ 
+@@ -41,6 +47,7 @@ export function getSameWindowPostMessageTargetOrigin(): string {
+ }
+ 
+ export function isSameWindowBridgeEvent(event: MessageEvent): boolean {
++  if (usesPrivateBridge()) return isPrivateBridgeEvent(event);
+   if (event.source !== globalThis.window) return false;
+ 
+   const origin = globalThis.location?.origin;
+@@ -51,6 +58,16 @@ export function isSameWindowBridgeEvent(event: MessageEvent): boolean {
+   return event.origin === origin;
+ }
+ 
++export function listenForBridgeMessages(
++  handler: (event: MessageEvent) => void,
++  options?: AddEventListenerOptions,
++): () => void {
++  const target = usesPrivateBridge() ? privateBridgeTarget() : globalThis;
++  const listener = (event: Event) => handler(event as MessageEvent);
++  target.addEventListener("message", listener, options);
++  return () => target.removeEventListener("message", listener, options);
++}
++
+ export function toPageMessage(payload: AnyObject): {
+   message: BridgeMarkedMessage;
+   transfer: Transferable[];
+@@ -63,6 +80,10 @@ export function toPageMessage(payload: AnyObject): {
+ }
+ 
+ export function postToPage(payload: AnyObject): void {
++  if (usesPrivateBridge()) {
++    emitPrivateBridgeMessage(toBridgeMessage(payload));
++    return;
++  }
+   const { message, transfer } = toPageMessage(payload);
+   const targetOrigin = getSameWindowPostMessageTargetOrigin();
+   if (transfer.length) {
+diff --git a/src/extension/telemetry-consent.ts b/src/extension/telemetry-consent.ts
+index f684863..db76c22 100644
+--- a/src/extension/telemetry-consent.ts
++++ b/src/extension/telemetry-consent.ts
+@@ -5,9 +5,9 @@ import {
+   TYPE_RES,
+ } from "./shared/constants";
+ import {
+-  getSameWindowPostMessageTargetOrigin,
+   isSameWindowBridgeEvent,
+-  toBridgeMessage,
++  listenForBridgeMessages,
++  postToPage,
+ } from "./shared/transport";
+ 
+ const CONSENT_REQUEST_TIMEOUT_MS = 15_000;
+@@ -15,9 +15,10 @@ const CONSENT_REQUEST_TIMEOUT_MS = 15_000;
+ export function requestTelemetryConsent(): Promise<boolean> {
+   return new Promise((resolve) => {
+     const id = crypto.randomUUID();
++    let stopListening = () => {};
+     const finish = (allowed: boolean) => {
+       clearTimeout(timeoutId);
+-      globalThis.removeEventListener("message", onMessage);
++      stopListening();
+       resolve(allowed);
+     };
+     const onMessage = (event: MessageEvent) => {
+@@ -33,16 +34,13 @@ export function requestTelemetryConsent(): Promise<boolean> {
+       CONSENT_REQUEST_TIMEOUT_MS,
+     );
+ 
+-    globalThis.addEventListener("message", onMessage);
++    stopListening = listenForBridgeMessages(onMessage);
+     try {
+-      globalThis.postMessage(
+-        toBridgeMessage({
++      postToPage({
+           type: TYPE_REQ,
+           id,
+           action: BG_MSG_TELEMETRY_CONSENT,
+-        }),
+-        getSameWindowPostMessageTargetOrigin(),
+-      );
++        });
+     } catch {
+       finish(false);
+     }
+diff --git a/src/extension/youtube-solver/client.ts b/src/extension/youtube-solver/client.ts
+new file mode 100644
+index 0000000..457dede
+--- /dev/null
++++ b/src/extension/youtube-solver/client.ts
+@@ -0,0 +1,82 @@
++import { usesPrivateBridge } from "../shared/private-bus";
++
++export type SolvedChallenges = { signature?: string; n?: string };
++/** Execute downloaded player expressions only in an opaque, API-less frame. */
++export async function solveInSandbox(
++  code: string,
++  signature?: string,
++  n?: string,
++  signal?: AbortSignal,
++): Promise<SolvedChallenges> {
++  if (!usesPrivateBridge())
++    throw new Error("Private solver requires an isolated extension context");
++  signal?.throwIfAborted();
++  if (
++    code.length > 8 * 1024 * 1024 ||
++    [signature, n].some(
++      (value) =>
++        value !== undefined &&
++        (typeof value !== "string" || value.length > 4096),
++    )
++  )
++    throw new Error("Invalid player challenge");
++  const { browser } = await import("wxt/browser");
++  signal?.throwIfAborted();
++  return new Promise((resolve, reject) => {
++    const frame = document.createElement("iframe");
++    const channel = new MessageChannel();
++    const id = crypto.randomUUID();
++    frame.style.display = "none";
++    frame.setAttribute("aria-hidden", "true");
++    frame.setAttribute("sandbox", "allow-scripts");
++    const cleanup = () => {
++      clearTimeout(timer);
++      signal?.removeEventListener("abort", abort);
++      channel.port1.close();
++      channel.port2.close();
++      frame.remove();
++    };
++    const fail = () => {
++      cleanup();
++      reject(new Error("YouTube sandbox solver unavailable"));
++    };
++    const abort = () => {
++      cleanup();
++      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
++    };
++    const timer = setTimeout(fail, 15000);
++    signal?.addEventListener("abort", abort, { once: true });
++    channel.port1.onmessage = (event) => {
++      const reply = event.data;
++      if (reply?.id !== id) return;
++      if (
++        !reply.ok ||
++        !reply.apiFree ||
++        [reply.result?.signature, reply.result?.n].some(
++          (value) =>
++            value !== undefined &&
++            (typeof value !== "string" || value.length > 4096),
++        )
++      ) {
++        fail();
++        return;
++      }
++      cleanup();
++      resolve({ signature: reply.result?.signature, n: reply.result?.n });
++    };
++    frame.addEventListener(
++      "load",
++      () => {
++        frame.contentWindow?.postMessage(
++          { type: "TAIGA_YOUTUBE_CHALLENGE", id, code, signature, n },
++          "*",
++          [channel.port2],
++        );
++      },
++      { once: true },
++    );
++    frame.addEventListener("error", fail, { once: true });
++    frame.src = browser.runtime.getURL("/youtube-solver.html");
++    (document.body ?? document.documentElement).append(frame);
++  });
++}
+diff --git a/src/extension/youtube-solver/sandbox.ts b/src/extension/youtube-solver/sandbox.ts
+new file mode 100644
+index 0000000..698ca1b
+--- /dev/null
++++ b/src/extension/youtube-solver/sandbox.ts
+@@ -0,0 +1,49 @@
++import { preprocessYouTubePlayer } from "../../audioDownloader/strategies/ytPlayerSolver.js";
++
++export function assertApiFreeRealm(realm: any = globalThis): void {
++  if (
++    realm.chrome?.runtime?.id ||
++    realm.browser?.runtime?.id ||
++    typeof realm.GM_getValue === "function" ||
++    typeof realm.GM_xmlhttpRequest === "function" ||
++    typeof realm.GM?.getValue === "function"
++  )
++    throw new Error("Refuse player execution in a privileged realm");
++}
++
++export function solveSandboxChallenge(data: any): {
++  signature?: string;
++  n?: string;
++} {
++  assertApiFreeRealm();
++  if (
++    typeof data?.code !== "string" ||
++    data.code.length > 8 * 1024 * 1024 ||
++    [data.signature, data.n].some(
++      (value) =>
++        value !== undefined &&
++        (typeof value !== "string" || value.length > 4096),
++    )
++  )
++    throw new Error("Invalid player challenge");
++  const prepared = preprocessYouTubePlayer(data.code);
++  const result = (0, eval)(
++    `(function(){const _result={sig:null,n:null};\n${prepared}\nreturn _result;})()`,
++  );
++  const solved = {
++    signature:
++      data.signature && result?.sig ? result.sig(data.signature) : undefined,
++    n: data.n && result?.n ? result.n(data.n) : undefined,
++  };
++  if (
++    (data.signature && !solved.signature) ||
++    (data.n && !solved.n) ||
++    Object.values(solved).some(
++      (value) =>
++        value !== undefined &&
++        (typeof value !== "string" || value.length > 4096),
++    )
++  )
++    throw new Error("Incomplete player challenge");
++  return solved;
++}
+diff --git a/src/index.ts b/src/index.ts
+index 2ba23b8..f7d934f 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -3,12 +3,14 @@ import { getService } from "@vot.js/ext/utils/videoData";
+ import { YANDEX_AUTH_ORIGIN } from "#modules/auth/consts.ts";
+ import { captureException } from "#modules/telemetry/client.ts";
+ import logger from "#utils/logger.ts";
++import { bindContentLifecycle } from "./bootstrap/contentLifecycle";
+ import { getOrCreateBootState } from "./bootstrap/bootState";
+ import { initIframeInteractor } from "./bootstrap/iframeInteractor";
+ import { ensureRuntimeActivated } from "./bootstrap/runtimeActivation";
+ import { bindObserverListeners } from "./bootstrap/videoObserverBinding";
+ import { resolveBootstrapMode } from "./core/bootstrapPolicy";
+ import { findConnectedContainerBySelector } from "./core/containerResolution";
++import { findDzenEmbedContainer } from "./core/dzenEmbed";
+ import debug from "./utils/debug";
+ import { isIframe } from "./utils/iframeConnector";
+ import { createIntervalIdleChecker } from "./utils/intervalIdleChecker";
+@@ -20,6 +22,15 @@ const videoObserver = new VideoObserver(videoObserverChecker);
+ const videosWrappers = new WeakMap<HTMLVideoElement, VideoHandler>();
+ let servicesCache: ServiceConf[] | null = null;
+ const bootState = getOrCreateBootState();
++let retired = false;
++let disposeObserver: (() => Promise<void>) | undefined;
++bindContentLifecycle(async () => {
++  retired = true;
++  videoObserver.disable();
++  videoObserverChecker.destroy();
++  await disposeObserver?.();
++  bootState.status = "idle";
++});
+ 
+ function getFrameContext() {
+   return {
+@@ -72,7 +83,7 @@ function findContainer(
+     debug.log("findContainer without shadowRoot", matched);
+   }
+ 
+-  return matched;
++  return matched ?? (site.host === "dzen" ? findDzenEmbedContainer(video) : null);
+ }
+ 
+ /**
+@@ -115,7 +126,8 @@ async function main(): Promise<void> {
+     logBootstrap("Lazy bootstrap enabled; waiting for video detection");
+   }
+ 
+-  bindObserverListeners({
++  if (retired) return;
++  disposeObserver = bindObserverListeners({
+     videoObserver,
+     videosWrappers,
+     ensureRuntimeActivated: (reason: string) =>
+@@ -129,6 +141,7 @@ async function main(): Promise<void> {
+ }
+ 
+ export async function bootstrapContentScript(): Promise<void> {
++  if (retired) return;
+   if (bootState.status === "booting" || bootState.status === "booted") {
+     logBootstrap("bootstrap already initialized, skipping duplicate run", {
+       status: bootState.status,
+@@ -139,7 +152,7 @@ export async function bootstrapContentScript(): Promise<void> {
+   bootState.status = "booting";
+   try {
+     await main();
+-    bootState.status = "booted";
++    if (!retired) bootState.status = "booted";
+   } catch (e) {
+     bootState.status = "failed";
+     bootState.error = e;
+@@ -153,8 +166,8 @@ export async function bootstrapContentScript(): Promise<void> {
+ 
+ // Auto-init: always bootstrap directly.
+ // In WXT builds (Chrome and Firefox) the prelude runs synchronously as a
+-// MAIN-world manifest content script at document_start, so GM polyfills are
+-// guaranteed to exist by the time this MAIN-world content script evaluates
++// ISOLATED-world manifest content script at document_start, so GM polyfills are
++// guaranteed to exist by the time this ISOLATED-world content script evaluates
+ // at document_end.  In non-WXT extension builds the bridge injects
+ // prelude.module.js before content.module.js.  No polling or readiness check needed.
+ void bootstrapContentScript();
+diff --git a/src/localization/localizationProvider.ts b/src/localization/localizationProvider.ts
+index c3a0e13..1230aa5 100644
+--- a/src/localization/localizationProvider.ts
++++ b/src/localization/localizationProvider.ts
+@@ -1,3 +1,5 @@
++import { isTaigaBuild } from "../config/taiga";
++import rawRussianLocale from "./locales/ru.json";
+ import logger from "#utils/logger.ts";
+ import { contentUrl } from "../config/config";
+ import type { FlatPhrases, Locale, Phrase } from "../types/localization";
+@@ -74,6 +76,9 @@ class LocalizationProvider {
+   }
+ 
+   async init() {
++    if (isTaigaBuild()) {
++      this.lang = "ru"; this.locale = toFlatObj(rawRussianLocale); return this;
++    }
+     const [langOverride, phrases] = await Promise.all([
+       votStorage.get<LangOverride>("localeLangOverride", "auto"),
+       votStorage.get<string>("localePhrases", ""),
+@@ -89,10 +94,12 @@ class LocalizationProvider {
+   }
+ 
+   getLang(): string {
++    if (isTaigaBuild()) return "ru";
+     return this.langOverride === "auto" ? lang : this.langOverride;
+   }
+ 
+   getAvailableLangs(): LangOverride[] {
++    if (isTaigaBuild()) return ["ru"];
+     return [...availableLocales];
+   }
+ 
+@@ -120,6 +127,7 @@ class LocalizationProvider {
+   }
+ 
+   async hasUsableCache(): Promise<boolean> {
++    if (isTaigaBuild()) return true;
+     const [storedLocaleLang, storedLocalePhrases] = await Promise.all([
+       votStorage.get<string>("localeLang", ""),
+       votStorage.get<string>("localePhrases", ""),
+@@ -128,6 +136,7 @@ class LocalizationProvider {
+   }
+ 
+   async checkUpdates(force = false): Promise<false | null | string> {
++    if (isTaigaBuild()) return false;
+     logger.log("Check locale updates...");
+     try {
+       const runtimeLocaleVersion = getRuntimeLocaleVersion();
+@@ -170,6 +179,9 @@ class LocalizationProvider {
+   }
+ 
+   async update(force = false) {
++    if (isTaigaBuild()) {
++      this.lang = "ru"; this.locale = toFlatObj(rawRussianLocale); return this;
++    }
+     const runtimeLocaleVersion = getRuntimeLocaleVersion();
+     const storedLocaleVersion = await votStorage.get<string>(
+       "localeVersion",
+diff --git a/src/modules/auth/message.ts b/src/modules/auth/message.ts
+index 8546785..610d5fa 100644
+--- a/src/modules/auth/message.ts
++++ b/src/modules/auth/message.ts
+@@ -4,6 +4,8 @@ import {
+   type AuthDataMessage,
+   type AuthMessageData,
+ } from "./types/message";
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
++import { isOAuthCallbackURL } from "../../extension/shared/auth-protocol";
+ 
+ function createAuthDataMessage(data: AuthMessageData): AuthDataMessage {
+   return {
+@@ -52,9 +54,46 @@ function postAuthCallbackData(): void {
+   globalThis.close();
+ }
+ 
+-export function handleAuthCallbackPage(): Promise<void> {
+-  return new Promise<void>((resolve) => {
++export async function handleAuthCallbackPage(): Promise<void> {
++  if (!usesPrivateBridge()) {
+     postAuthCallbackData();
+-    resolve();
++    return;
++  }
++  if (
++    !isOAuthCallbackURL(globalThis.location.href) ||
++    globalThis.self !== globalThis.top
++  )
++    return;
++  const params = new URLSearchParams(globalThis.location.search);
++  const state = params.get("state"),
++    code = params.get("code");
++  if (!state || !code) return;
++  const { relayAuthCallback } = await import("./runtime");
++  if (await relayAuthCallback({ state, code })) globalThis.close();
++}
++
++export function listenForAuthData(
++  handler: (event: MessageEvent<unknown>) => unknown,
++): () => void {
++  if (!usesPrivateBridge()) {
++    globalThis.addEventListener("message", handler);
++    return () => globalThis.removeEventListener("message", handler);
++  }
++  let stopped = false,
++    cleanup: (() => void) | undefined;
++  void import("./runtime").then((runtime) => {
++    if (!stopped)
++      cleanup = runtime.listenPrivateAuth((data) => {
++        // Never dispatch this event onto a public DOM/Window target.
++        Promise.resolve(
++          handler(
++            new MessageEvent("message", { data: createAuthDataMessage(data) }),
++          ),
++        ).catch(() => {});
++      });
+   });
++  return () => {
++    stopped = true;
++    cleanup?.();
++  };
+ }
+diff --git a/src/modules/auth/private-session.ts b/src/modules/auth/private-session.ts
+new file mode 100644
+index 0000000..1f559f2
+--- /dev/null
++++ b/src/modules/auth/private-session.ts
+@@ -0,0 +1,33 @@
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
++
++export const AUTH_SESSION_TTL = 10 * 60 * 1000;
++let pending: { state: string; verifier: string; expires: number } | undefined;
++
++export function saveAuthSession(state: string, verifier: string): void {
++  if (usesPrivateBridge())
++    pending = { state, verifier, expires: Date.now() + AUTH_SESSION_TTL };
++  else {
++    sessionStorage.setItem("votYandexState", state);
++    sessionStorage.setItem("votYandexCodeVerifier", verifier);
++  }
++}
++export function getAuthState(): string | undefined {
++  if (!usesPrivateBridge())
++    return sessionStorage.getItem("votYandexState") ?? undefined;
++  if (pending && pending.expires <= Date.now()) pending = undefined;
++  return pending?.state;
++}
++export function getAuthVerifier(): string {
++  return usesPrivateBridge()
++    ? getAuthState()
++      ? pending!.verifier
++      : ""
++    : (sessionStorage.getItem("votYandexCodeVerifier") ?? "");
++}
++export function clearAuthSession(): void {
++  if (usesPrivateBridge()) pending = undefined;
++  else {
++    sessionStorage.removeItem("votYandexState");
++    sessionStorage.removeItem("votYandexCodeVerifier");
++  }
++}
+diff --git a/src/modules/auth/runtime.ts b/src/modules/auth/runtime.ts
+new file mode 100644
+index 0000000..03fb8e4
+--- /dev/null
++++ b/src/modules/auth/runtime.ts
+@@ -0,0 +1,63 @@
++import { browser } from "wxt/browser";
++import {
++  AUTH_CALLBACK,
++  AUTH_CANCEL,
++  AUTH_DELIVER,
++  AUTH_REGISTER,
++  AUTH_OPEN,
++  AUTH_NAVIGATE,
++} from "../../extension/shared/auth-protocol";
++import type { AuthMessageData } from "./types/message";
++
++export async function registerAuthOwner(state: string): Promise<void> {
++  const response = await browser.runtime.sendMessage({
++    type: AUTH_REGISTER,
++    state,
++  });
++  if (!response?.ok) throw new Error("Unable to register private auth session");
++}
++export async function cancelAuthOwner(state: string): Promise<void> {
++  await browser.runtime.sendMessage({ type: AUTH_CANCEL, state });
++}
++export async function relayAuthCallback(
++  data: AuthMessageData,
++): Promise<boolean> {
++  const response = await browser.runtime.sendMessage({
++    type: AUTH_CALLBACK,
++    ...data,
++  });
++  return response?.ok === true;
++}
++export function listenPrivateAuth(
++  handler: (data: AuthMessageData) => void,
++): () => void {
++  const receive = (
++    message: any,
++    sender: any,
++    sendResponse: (value: unknown) => void,
++  ) => {
++    if (sender.id === browser.runtime.id && message?.type === AUTH_DELIVER) {
++      handler(message.data);
++      sendResponse({ ok: true });
++    }
++  };
++  browser.runtime.onMessage.addListener(receive);
++  return () => browser.runtime.onMessage.removeListener(receive);
++}
++
++export async function openPrivateAuthWindow(url: string): Promise<void> {
++  const state = new URL(url).searchParams.get("state");
++  const opened = await browser.runtime.sendMessage({ type: AUTH_OPEN, state });
++  if (!opened?.ok) throw new Error("Unable to reserve private auth popup");
++  try {
++    const response = await browser.runtime.sendMessage({
++      type: AUTH_NAVIGATE,
++      state,
++      url,
++    });
++    if (!response?.ok) throw new Error("Unable to navigate private auth popup");
++  } catch (error) {
++    if (state) await cancelAuthOwner(state).catch(() => {});
++    throw error;
++  }
++}
+diff --git a/src/modules/auth/window.ts b/src/modules/auth/window.ts
+index f52877c..16e79b3 100644
+--- a/src/modules/auth/window.ts
++++ b/src/modules/auth/window.ts
+@@ -1,3 +1,4 @@
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
+ import { captureException } from "../telemetry/client";
+ import { createAuthLink } from "./yandex";
+ 
+@@ -59,6 +60,10 @@ export async function openAuthWindow(): Promise<void> {
+     throw err;
+   }
+ 
++  if (usesPrivateBridge()) {
++    await (await import("./runtime")).openPrivateAuthWindow(authLink);
++    return;
++  }
+   globalThis
+     .open(authLink, AUTH_WINDOW_NAME, getAuthWindowFeatures())
+     ?.focus?.();
+diff --git a/src/modules/auth/yandex.ts b/src/modules/auth/yandex.ts
+index 547de6a..c51c197 100644
+--- a/src/modules/auth/yandex.ts
++++ b/src/modules/auth/yandex.ts
+@@ -14,6 +14,13 @@ import {
+   YANDEX_USER_INFO_URL,
+ } from "./consts";
+ import type { AuthMessageData } from "./types/message";
++import { usesPrivateBridge } from "../../extension/shared/private-bus";
++import {
++  saveAuthSession,
++  getAuthState,
++  getAuthVerifier,
++  clearAuthSession,
++} from "./private-session";
+ import type {
+   AuthError,
+   TokenError,
+@@ -86,7 +93,10 @@ const isTokenError = (data: unknown): data is TokenError => {
+   );
+ };
+ 
+-async function getOAuthTokenByCode(code: string): Promise<TokenInfo> {
++async function getOAuthTokenByCode(
++  code: string,
++  verifier: string,
++): Promise<TokenInfo> {
+   const res = await GM_fetch(YANDEX_AUTH_TOKEN_URL, {
+     method: "POST",
+     headers: {
+@@ -97,7 +107,7 @@ async function getOAuthTokenByCode(code: string): Promise<TokenInfo> {
+       code,
+       client_id: YANDEX_AUTH_CLIENT_ID,
+       redirect_uri: YANDEX_AUTH_REDIRECT_URI,
+-      code_verifier: sessionStorage.getItem("votYandexCodeVerifier") || "",
++      code_verifier: verifier,
+     }).toString(),
+   });
+   const data = await readAuthJson<TokenResponse>(res);
+@@ -168,10 +178,13 @@ export async function updateAccountInfo() {
+   }
+ }
+ 
+-async function exchangeCodeForAccount(code: string): Promise<void> {
++async function exchangeCodeForAccount(
++  code: string,
++  verifier: string,
++): Promise<void> {
+   let token: TokenInfo;
+   try {
+-    token = await getOAuthTokenByCode(code);
++    token = await getOAuthTokenByCode(code, verifier);
+   } catch (err) {
+     reportAuthFailure(
+       err,
+@@ -189,8 +202,7 @@ async function exchangeCodeForAccount(code: string): Promise<void> {
+   };
+   await votStorage.set<Account>("account", account);
+   updateAccount(account);
+-  sessionStorage.removeItem("votYandexState");
+-  sessionStorage.removeItem("votYandexCodeVerifier");
++  if (!usesPrivateBridge()) clearAuthSession();
+ 
+   await updateAccountInfo();
+ }
+@@ -216,7 +228,7 @@ export async function updateAccountByCallbackData(
+     return pendingCodeExchange.promise;
+   }
+ 
+-  const storedState = sessionStorage.getItem("votYandexState");
++  const storedState = getAuthState();
+   if (!state || state !== storedState) {
+     throw new Error("[VOT] Invalid state value");
+   }
+@@ -225,7 +237,16 @@ export async function updateAccountByCallbackData(
+     throw new Error("[VOT] Invalid auth code response");
+   }
+ 
+-  const promise = exchangeCodeForAccount(code);
++  const verifier = getAuthVerifier();
++  if (!verifier && usesPrivateBridge())
++    throw new Error("[VOT] Missing private auth verifier");
++  const promise = exchangeCodeForAccount(code, verifier).finally(() => {
++    if (usesPrivateBridge() && getAuthState() === state) clearAuthSession();
++    if (usesPrivateBridge())
++      void import("./runtime")
++        .then((runtime) => runtime.cancelAuthOwner(state))
++        .catch(() => {});
++  });
+   pendingCodeExchange = { code, state, promise };
+   return promise;
+ }
+@@ -234,8 +255,15 @@ export const createAuthLink = async (): Promise<string> => {
+   const state = getUUID();
+   const codeVerifier = createCodeVerifier();
+   const codeChallenge = await createCodeChallenge(codeVerifier);
+-  sessionStorage.setItem("votYandexCodeVerifier", codeVerifier);
+-  sessionStorage.setItem("votYandexState", state);
++  saveAuthSession(state, codeVerifier);
++  if (usesPrivateBridge()) {
++    try {
++      await (await import("./runtime")).registerAuthOwner(state);
++    } catch (error) {
++      clearAuthSession();
++      throw error;
++    }
++  }
+ 
+   const params = new URLSearchParams({
+     client_id: YANDEX_AUTH_CLIENT_ID,
+diff --git a/src/modules/telemetry/client.ts b/src/modules/telemetry/client.ts
+index 557bf47..d05bf48 100644
+--- a/src/modules/telemetry/client.ts
++++ b/src/modules/telemetry/client.ts
+@@ -1,3 +1,4 @@
++import { isTaigaBuild } from "../../config/taiga";
+ import logger from "#utils/logger.ts";
+ import { browserInfo } from "../../utils/browserInfo";
+ import { GM_fetch, getGMInfo, setGmFetchFailureHandler } from "../../utils/gm";
+@@ -79,6 +80,7 @@ export function captureException(
+   error: unknown,
+   options: CaptureOptions,
+ ): void {
++  if (isTaigaBuild()) return;
+   report(error, options).catch((err) => {
+     logger.info("[telemetry] failed to report error", err);
+   });
+diff --git a/src/modules/telemetry/consent.ts b/src/modules/telemetry/consent.ts
+index 8346aec..fbc852f 100644
+--- a/src/modules/telemetry/consent.ts
++++ b/src/modules/telemetry/consent.ts
+@@ -1,6 +1,8 @@
++import { isTaigaBuild } from "../../config/taiga";
+ import { requestTelemetryConsent } from "../../extension/telemetry-consent";
+ 
+ export async function getDefaultSendErrorReports(): Promise<boolean> {
++  if (isTaigaBuild()) return false;
+   if (
+     typeof VOT_BUILD_VARIANT === "undefined" ||
+     VOT_BUILD_VARIANT !== "firefox"
+diff --git a/src/stores/settings.ts b/src/stores/settings.ts
+index b38267c..fac0b06 100644
+--- a/src/stores/settings.ts
++++ b/src/stores/settings.ts
+@@ -78,6 +78,8 @@ export type SettingsStore = {
+   subtitlesOpacity: number;
+ };
+ 
++import { isTaigaBuild } from "../config/taiga";
++
+ export function createDefaultSettings(
+   audioContextSupported = false,
+   sendErrorReports = typeof VOT_BUILD_VARIANT === "undefined" ||
+@@ -86,13 +88,13 @@ export function createDefaultSettings(
+   return {
+     // menu
+     defaultVolume: 100,
+-    responseLanguage: calculatedResLang,
+-    useLivelyVoice: false,
++    responseLanguage: isTaigaBuild() ? "ru" : calculatedResLang,
++    useLivelyVoice: isTaigaBuild(),
+     // translation
+     autoTranslate: false,
+     autoPauseOnTranslate: false,
+     autoSubtitles: false,
+-    dontTranslateLanguages: [calculatedResLang],
++    dontTranslateLanguages: [isTaigaBuild() ? "ru" : calculatedResLang],
+     dontTranslateByYTMusic: false,
+     enabledAutoVolume: true,
+     autoVolume: DEFAULT_AUTO_VOLUME,
+@@ -109,7 +111,7 @@ export function createDefaultSettings(
+     detectService: DEFAULT_DETECT_SERVICE,
+     // other
+     translateAPIErrors: true,
+-    sendErrorReports,
++    sendErrorReports: isTaigaBuild() ? false : sendErrorReports,
+     newAudioPlayer: audioContextSupported,
+     onlyBypassMediaCSP: audioContextSupported,
+     showPiPButton: false,
+diff --git a/src/ui/settingsController.ts b/src/ui/settingsController.ts
+index b77eeee..c2bc7d9 100644
+--- a/src/ui/settingsController.ts
++++ b/src/ui/settingsController.ts
+@@ -50,7 +50,7 @@ import {
+   type LangOverride,
+   localizationProvider,
+ } from "../localization/localizationProvider";
+-import { isAuthDataMessage } from "../modules/auth/message";
++import { isAuthDataMessage, listenForAuthData } from "../modules/auth/message";
+ import { openAuthWindow } from "../modules/auth/window";
+ import { updateAccountByCallbackData } from "../modules/auth/yandex";
+ import type { HotkeyActionItem } from "../modules/hotkeys/types";
+@@ -143,6 +143,7 @@ export class SettingsController {
+   private dialogOpen?: Accessor<boolean>;
+   private setDialogOpen?: Setter<boolean>;
+   private accountStorageListenerCleanup?: () => void;
++  private authListenerCleanup?: () => void;
+   constructor({
+     globalPortal,
+     data = {},
+@@ -559,7 +560,7 @@ export class SettingsController {
+     if (!this.isInitialized()) {
+       throw new Error("[VOT] SettingsController isn't initialized");
+     }
+-    globalThis.addEventListener("message", this.onAuthDataMessage);
++    this.authListenerCleanup = listenForAuthData(this.onAuthDataMessage);
+     this.bindAccountStorageListener();
+     return this;
+   }
+@@ -589,7 +590,8 @@ export class SettingsController {
+   private doReleaseUIEvents(): void {
+     this.accountStorageListenerCleanup?.();
+     this.accountStorageListenerCleanup = undefined;
+-    globalThis.removeEventListener("message", this.onAuthDataMessage);
++    this.authListenerCleanup?.();
++    this.authListenerCleanup = undefined;
+     this.flushStoragePersists();
+     for (const event of Object.values(this.events)) event.clear();
+   }
+diff --git a/src/videoHandler/modules/events.ts b/src/videoHandler/modules/events.ts
+index e0fd32b..f99fb8a 100644
+--- a/src/videoHandler/modules/events.ts
++++ b/src/videoHandler/modules/events.ts
+@@ -3,6 +3,7 @@ import { getVideoID } from "@vot.js/ext/utils/videoData";
+ import { availableLangs } from "@vot.js/shared/consts";
+ import type { RequestLang } from "@vot.js/shared/types/data";
+ import { DEFAULT_AUTO_HIDE_DELAY } from "../../config/config";
++import { dzenEmbedViewport, isDzenEmbedAd } from "../../core/dzenEmbed";
+ import {
+   isDesktopYouTubeLikeSite,
+   isMuteSyncDisabledHost,
+@@ -16,6 +17,8 @@ import { GM_fetch } from "../../utils/gm";
+ import { isIframe } from "../../utils/iframeConnector";
+ import { clampPercentInt } from "../../utils/volume";
+ import type { VideoHandler } from "../../VideoHandler";
++import { createTranslationClockCorrection } from "../translationClock";
++import { TAIGA_PLAYER_MUTED_ATTRIBUTE } from "../translationVolume";
+ import { handlePlaybackResumedTranslationRefresh } from "./translation";
+ 
+ type ScopedAddListener = (
+@@ -360,6 +363,19 @@ function bindPlaybackRefreshOnResume(ctx: ExtraEventsContext): void {
+ }
+ function bindVideoLifecycleEvents(ctx: ExtraEventsContext): void {
+   const { self, overlayView, add } = ctx;
++  const correctTranslationClock = createTranslationClockCorrection();
++  add(self.video, "timeupdate", (event) => {
++    const playback = self.audioPlayer;
++    if (
++      !event.isTrusted || event.currentTarget !== self.video ||
++      !self.videoData || self.videoData.isStream ||
++      !playback || playback.destroyed || playback.video !== self.video
++    ) return;
++    const player = playback.player;
++    if (!player.currentSrc || player.currentSrc !== player.src) return;
++    const audio = "audio" in player ? player.audio : player.audioElement;
++    if (audio) correctTranslationClock(self.video, audio, performance.now());
++  });
+   const safeSetCanPlay = async () => {
+     try {
+       await self.setCanPlay();
+@@ -376,6 +392,21 @@ function bindVideoLifecycleEvents(ctx: ExtraEventsContext): void {
+       await safeSetCanPlay();
+     });
+   };
++  // Dzen can play a commercial through the same video element as the clip.
++  const dzenViewport = self.site.host === "dzen" ? dzenEmbedViewport(self.video) : null;
++  if (dzenViewport) {
++    let playingAd = isDzenEmbedAd(self.video);
++    const observer = new MutationObserver(() => {
++      const next = isDzenEmbedAd(self.video);
++      if (next === playingAd) return;
++      playingAd = next;
++      if (next || self.video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
++        queueSetCanPlay();
++      }
++    });
++    observer.observe(dzenViewport, { attributes: true, attributeFilter: ["class"] });
++    self.abortController.signal.addEventListener("abort", () => observer.disconnect(), { once: true });
++  }
+   let emptiedHandled = false;
+   add(self.video, "canplay", () => {
+     emptiedHandled = false;
+@@ -411,6 +442,9 @@ function bindVideoLifecycleEvents(ctx: ExtraEventsContext): void {
+       debug.log("Failed to handle emptied lifecycle event", error);
+     });
+   });
++  const nativeMute = new MutationObserver(() => self.syncTranslationPlaybackVolume());
++  nativeMute.observe(self.video, { attributes: true, attributeFilter: [TAIGA_PLAYER_MUTED_ATTRIBUTE] });
++  self.abortController.signal.addEventListener("abort", () => nativeMute.disconnect(), { once: true });
+   if (!isMuteSyncDisabledHost(self.site.host)) {
+     add(self.video, "volumechange", () => {
+       self.syncVideoVolumeSlider();
+diff --git a/src/videoHandler/modules/translationPlayback.ts b/src/videoHandler/modules/translationPlayback.ts
+index e1835c9..e29d928 100644
+--- a/src/videoHandler/modules/translationPlayback.ts
++++ b/src/videoHandler/modules/translationPlayback.ts
+@@ -13,7 +13,7 @@ import debug from "../../utils/debug";
+ import { toErrorMessage } from "../../utils/errors";
+ import type { VideoHandler } from "../../VideoHandler";
+ import VOTLocalizedError from "../../VOTLocalizedError";
+-import { applyTranslationPlaybackVolume } from "../translationVolume";
++import { applyTranslationPlaybackVolume, isTaigaPlayerMuted } from "../translationVolume";
+ import {
+   isYandexAudioUrlOrProxy,
+   proxifyYandexAudioUrl,
+@@ -397,6 +397,7 @@ async function applyTranslationSource(
+ 
+   try {
+     if (didSetSource) {
++      if (isTaigaPlayerMuted(handler.video)) handler.syncTranslationPlaybackVolume();
+       await handler.audioPlayer.init();
+     }
+     if (handler.isActionStale(actionContext)) {
+@@ -436,6 +437,7 @@ async function applyTranslationSource(
+       };
+     }
+ 
++    if (isTaigaPlayerMuted(handler.video)) handler.syncTranslationPlaybackVolume();
+     if (!handler.video.paused && handler.audioPlayer.player.src) {
+       handler.audioPlayer.player.lipSync("play");
+     }
+diff --git a/src/videoHandler/translationClock.ts b/src/videoHandler/translationClock.ts
+new file mode 100644
+index 0000000..775650d
+--- /dev/null
++++ b/src/videoHandler/translationClock.ts
+@@ -0,0 +1,38 @@
++type PlaybackClock = Pick<
++  HTMLMediaElement,
++  "currentTime" | "paused" | "seeking" | "ended" | "readyState"
++>;
++type TranslationClock = PlaybackClock & Pick<HTMLAudioElement, "buffered">;
++
++const haveFutureData = 3;
++const driftToleranceSeconds = 0.25;
++const minimumCorrectionIntervalMs = 1000;
++
++function advancing(media: PlaybackClock): boolean {
++  return (
++    !media.paused && !media.seeking && !media.ended &&
++    media.readyState >= haveFutureData
++  );
++}
++
++export function createTranslationClockCorrection() {
++  let lastCorrectionAt = Number.NEGATIVE_INFINITY;
++  return (video: PlaybackClock, audio: TranslationClock, now: number): void => {
++    if (
++      now - lastCorrectionAt < minimumCorrectionIntervalMs ||
++      !advancing(video) || !advancing(audio)
++    ) return;
++    const target = video.currentTime;
++    const drift = Math.abs(target - audio.currentTime);
++    if (!Number.isFinite(drift) || drift < driftToleranceSeconds) return;
++
++    // Seek only inside data the translated player already buffered.
++    const buffered = audio.buffered;
++    for (let index = 0; index < buffered.length; index++) {
++      if (target < buffered.start(index) || target >= buffered.end(index)) continue;
++      audio.currentTime = target;
++      lastCorrectionAt = now;
++      return;
++    }
++  };
++}
+diff --git a/src/videoHandler/translationVolume.ts b/src/videoHandler/translationVolume.ts
+index aa09fb5..a706cee 100644
+--- a/src/videoHandler/translationVolume.ts
++++ b/src/videoHandler/translationVolume.ts
+@@ -1,8 +1,17 @@
+ import { clamp } from "../utils/number";
+ 
++export const TAIGA_PLAYER_MUTED_ATTRIBUTE = "data-taiga-player-muted";
++
++export function isTaigaPlayerMuted(video?: HTMLVideoElement): boolean {
++  return video?.hasAttribute?.(TAIGA_PLAYER_MUTED_ATTRIBUTE) ?? false;
++}
++
+ type GainBackedPlayer = {
+   volume: number;
+   gainNode?: GainNode;
++  chaimu?: { video: HTMLVideoElement };
++  audio?: HTMLAudioElement;
++  audioElement?: HTMLAudioElement;
+ };
+ 
+ // Infinity must not reach AudioParam (TypeError) or saturate to max volume.
+@@ -47,21 +56,25 @@ export function safeSetPlayerVolume(
+   player: GainBackedPlayer,
+   volume: number,
+ ): void {
++  const muted = isTaigaPlayerMuted(player.chaimu?.video);
++  const audio = player.audio ?? player.audioElement;
++  if (audio) audio.muted = muted;
++  const outputVolume = muted ? 0 : volume;
+   const gainNode = player.gainNode;
+   if (gainNode?.gain) {
+     setAudioParamInstant(
+       gainNode.gain,
+-      normalizeGainVolume(volume),
++      normalizeGainVolume(outputVolume),
+       gainNode.context,
+     );
+     return;
+   }
+ 
+-  player.volume = normalizeMediaElementVolume(volume);
++  player.volume = normalizeMediaElementVolume(outputVolume);
+ }
+ 
+ export function applyTranslationPlaybackVolume(
+-  player: { volume: number; gainNode?: GainNode } | undefined,
++  player: GainBackedPlayer | undefined,
+   volumePercent: number | undefined,
+   fallbackVolumePercent: number | undefined,
+ ): void {
+diff --git a/tests/clamp-semantics.test.ts b/tests/clamp-semantics.test.ts
+index c41442e..36bc988 100644
+--- a/tests/clamp-semantics.test.ts
++++ b/tests/clamp-semantics.test.ts
+@@ -1,6 +1,9 @@
+ import { describe, expect, test } from "bun:test";
+ import { clamp } from "../src/utils/number.ts";
+-import { safeSetPlayerVolume } from "../src/videoHandler/translationVolume.ts";
++import {
++  safeSetPlayerVolume,
++  TAIGA_PLAYER_MUTED_ATTRIBUTE,
++} from "../src/videoHandler/translationVolume.ts";
+ 
+ describe("clamp", () => {
+   test("clamps finite and infinite values into bounds", () => {
+@@ -23,6 +26,36 @@ describe("clamp", () => {
+ });
+ 
+ describe("safeSetPlayerVolume", () => {
++  test("keeps the translated HTML and Web Audio outputs muted while changing the volume", () => {
++    const attributes = new Set<string>();
++    const video = {
++      hasAttribute: (name: string) => attributes.has(name),
++    } as HTMLVideoElement;
++    const audio = { muted: false } as HTMLAudioElement;
++    const elementPlayer = { chaimu: { video }, audio, volume: 0.3 };
++    const gain = { value: 0.3 };
++    const graphPlayer = {
++      chaimu: { video },
++      audioElement: { muted: false } as HTMLAudioElement,
++      gainNode: { gain } as unknown as GainNode,
++      volume: 0.3,
++    };
++    attributes.add(TAIGA_PLAYER_MUTED_ATTRIBUTE);
++    safeSetPlayerVolume(elementPlayer, 0.7);
++    safeSetPlayerVolume(graphPlayer, 0.7);
++    expect(elementPlayer.volume).toBe(0);
++    expect(gain.value).toBe(0);
++    expect(elementPlayer.audio.muted).toBe(true);
++    expect(graphPlayer.audioElement.muted).toBe(true);
++
++    attributes.delete(TAIGA_PLAYER_MUTED_ATTRIBUTE);
++    safeSetPlayerVolume(elementPlayer, 0.7);
++    safeSetPlayerVolume(graphPlayer, 0.7);
++    expect(elementPlayer.volume).toBe(0.7);
++    expect(gain.value).toBe(0.7);
++    expect(elementPlayer.audio.muted).toBe(false);
++    expect(graphPlayer.audioElement.muted).toBe(false);
++  });
+   test("maps non-finite volume to 0 for media element players", () => {
+     for (const value of [
+       Number.NaN,
+diff --git a/tests/taiga-auth-relay.test.ts b/tests/taiga-auth-relay.test.ts
+new file mode 100644
+index 0000000..97f4c63
+--- /dev/null
++++ b/tests/taiga-auth-relay.test.ts
+@@ -0,0 +1,194 @@
++import { expect, test } from "bun:test";
++import {
++  createAuthRelay,
++  type AuthOwner,
++} from "../src/extension/background/auth-relay-core";
++import {
++  AUTH_CALLBACK,
++  AUTH_CANCEL,
++  AUTH_REGISTER,
++  AUTH_OPEN,
++  AUTH_NAVIGATE,
++} from "../src/extension/shared/auth-protocol";
++
++const state = "synthetic_state_123456789";
++function fixture() {
++  let owners: AuthOwner[] = [],
++    now = 1000,
++    live = true;
++  const delivered: any[] = [];
++  const closed: number[] = [];
++  const navigated: any[] = [];
++  const handle = createAuthRelay({
++    openPopup: async () => ({ id: 2 }),
++    navigatePopup: async (id, url) => {
++      navigated.push({ id, url });
++    },
++    closePopup: async (id) => {
++      closed.push(id);
++    },
++    load: async () => owners,
++    save: async (value) => {
++      owners = value;
++    },
++    now: () => now,
++    getTab: async () => {
++      if (!live) throw new Error("Closed tab");
++      return { url: "https://owned.invalid/watch" };
++    },
++    deliver: async (owner, message) => {
++      delivered.push({ owner, message });
++      return { ok: true };
++    },
++  });
++  const owner = {
++    tab: { id: 1 },
++    frameId: 0,
++    documentId: "owned-document",
++    url: "https://owned.invalid/watch",
++  };
++  const callback = {
++    tab: { id: 2, openerTabId: 1 },
++    frameId: 0,
++    documentId: "callback-document",
++    url: `https://oauth.yandex.ru/verification_code?state=${state}&code=synthetic-code`,
++  };
++  return {
++    handle,
++    owner,
++    callback,
++    delivered,
++    closed,
++    navigated,
++    expire: () => {
++      now += 11 * 60 * 1000;
++    },
++    close: () => {
++      live = false;
++    },
++  };
++}
++test("private callback reaches its registered frame once, including concurrent delivery", async () => {
++  const f = fixture();
++  await f.handle({ type: AUTH_REGISTER, state }, f.owner);
++  await f.handle({ type: AUTH_OPEN, state }, f.owner);
++  const results = await Promise.allSettled([
++    f.handle(
++      { type: AUTH_CALLBACK, state, code: "synthetic-code" },
++      f.callback,
++    ),
++    f.handle(
++      { type: AUTH_CALLBACK, state, code: "synthetic-code" },
++      f.callback,
++    ),
++  ]);
++  expect(results.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
++  expect(f.delivered).toHaveLength(1);
++  expect(f.delivered[0].owner.documentId).toBe("owned-document");
++});
++test("wrong callback URL, state, frame and tab cannot consume a live session", async () => {
++  const f = fixture();
++  await f.handle({ type: AUTH_REGISTER, state }, f.owner);
++  await f.handle({ type: AUTH_OPEN, state }, f.owner);
++  for (const sender of [
++    { ...f.callback, url: f.callback.url.replace("https:", "http:") },
++    { ...f.callback, frameId: 1 },
++    { ...f.callback, tab: { id: 9, openerTabId: 1 } },
++    {
++      ...f.callback,
++      url: f.callback.url.replace("code=synthetic-code", "code=wrong"),
++    },
++  ])
++    await expect(
++      f.handle({ type: AUTH_CALLBACK, state, code: "synthetic-code" }, sender),
++    ).rejects.toThrow();
++  await expect(
++    f.handle(
++      { type: AUTH_CALLBACK, state: `${state}wrong`, code: "synthetic-code" },
++      f.callback,
++    ),
++  ).rejects.toThrow();
++  expect(f.delivered).toHaveLength(0);
++  await f.handle(
++    { type: AUTH_CALLBACK, state, code: "synthetic-code" },
++    f.callback,
++  );
++  expect(f.delivered).toHaveLength(1);
++});
++test("expired, cancelled and closed owners never receive callback codes", async () => {
++  for (const mode of ["expire", "close", "cancel"] as const) {
++    const f = fixture();
++    await f.handle({ type: AUTH_REGISTER, state }, f.owner);
++    await f.handle({ type: AUTH_OPEN, state }, f.owner);
++    if (mode === "cancel") {
++      await expect(
++        f.handle({ type: AUTH_CANCEL, state }, { ...f.owner, frameId: 2 }),
++      ).rejects.toThrow();
++      await f.handle({ type: AUTH_CANCEL, state }, f.owner);
++    } else f[mode]();
++    await expect(
++      f.handle(
++        { type: AUTH_CALLBACK, state, code: "synthetic-code" },
++        f.callback,
++      ),
++    ).rejects.toThrow();
++    expect(f.delivered).toHaveLength(0);
++  }
++});
++
++test("callback is bound to a privately created tab even when CEF omits openerTabId", async () => {
++  const f = fixture();
++  await f.handle({ type: AUTH_REGISTER, state }, f.owner);
++  await expect(
++    f.handle(
++      { type: AUTH_CALLBACK, state, code: "synthetic-code" },
++      f.callback,
++    ),
++  ).rejects.toThrow();
++  await expect(
++    f.handle(
++      { type: AUTH_OPEN, state },
++      { ...f.owner, documentId: "other-document" },
++    ),
++  ).rejects.toThrow();
++  await f.handle({ type: AUTH_OPEN, state }, f.owner);
++  await f.handle(
++    { type: AUTH_CALLBACK, state, code: "synthetic-code" },
++    { ...f.callback, tab: { id: 2 } },
++  );
++  expect(f.delivered).toHaveLength(1);
++  expect(f.closed).toEqual([2]);
++});
++test("only the owner may navigate its reserved popup to the exact Yandex authorize request", async () => {
++  const f = fixture();
++  await f.handle({ type: AUTH_REGISTER, state }, f.owner);
++  await f.handle({ type: AUTH_OPEN, state }, f.owner);
++  const url =
++    "https://oauth.yandex.ru/authorize?" +
++    new URLSearchParams({
++      state,
++      client_id: "1666fbe22f3749c581002a4f97b2592d",
++      redirect_uri: "https://oauth.yandex.ru/verification_code",
++      response_type: "code",
++      code_challenge_method: "S256",
++      code_challenge: "a".repeat(43),
++    });
++  for (const bad of [
++    url.replace("https:", "http:"),
++    url.replace("/authorize?", "/other?"),
++    url.replace(state, "wrong-state"),
++    url.replace("1666fbe22f3749c581002a4f97b2592d", "wrong-client"),
++  ])
++    await expect(
++      f.handle({ type: AUTH_NAVIGATE, state, url: bad }, f.owner),
++    ).rejects.toThrow();
++  await expect(
++    f.handle(
++      { type: AUTH_NAVIGATE, state, url },
++      { ...f.owner, documentId: "other-document" },
++    ),
++  ).rejects.toThrow();
++  expect(f.navigated).toHaveLength(0);
++  await f.handle({ type: AUTH_NAVIGATE, state, url }, f.owner);
++  expect(f.navigated).toEqual([{ id: 2, url }]);
++});
+diff --git a/tests/taiga-auth-runtime.test.ts b/tests/taiga-auth-runtime.test.ts
+new file mode 100644
+index 0000000..b795b9b
+--- /dev/null
++++ b/tests/taiga-auth-runtime.test.ts
+@@ -0,0 +1,114 @@
++import { afterEach, expect, mock, test } from "bun:test";
++import { memoryStorage } from "./helpers/storage";
++
++const messages: any[] = [];
++let runtimeListener: ((...args: any[]) => unknown) | undefined;
++mock.module("wxt/browser", () => ({
++  browser: {
++    runtime: {
++      id: "synthetic-extension",
++      onMessage: {
++        addListener: (fn: (...args: any[]) => unknown) => {
++          runtimeListener = fn;
++        },
++        removeListener: () => {
++          runtimeListener = undefined;
++        },
++      },
++      sendMessage: async (message: any) => {
++        messages.push(message);
++        return { ok: true };
++      },
++    },
++  },
++}));
++const { createAuthLink } = await import("../src/modules/auth/yandex");
++const { handleAuthCallbackPage } = await import("../src/modules/auth/message");
++const { getAuthVerifier, clearAuthSession } = await import(
++  "../src/modules/auth/private-session"
++);
++const g = globalThis as any;
++const keys = [
++  "TAIGA_BUILD",
++  "IS_EXTENSION",
++  "sessionStorage",
++  "location",
++  "self",
++  "top",
++  "opener",
++  "close",
++];
++const old = Object.fromEntries(keys.map((key) => [key, g[key]]));
++afterEach(() => {
++  if (g.TAIGA_BUILD) clearAuthSession();
++  for (const key of keys) g[key] = old[key];
++});
++
++test("private callback listener acknowledges delivery and ignores other extensions", async () => {
++  const { listenPrivateAuth } = await import("../src/modules/auth/runtime");
++  const received: unknown[] = [],
++    replies: unknown[] = [];
++  const stop = listenPrivateAuth((data) => {
++    received.push(data);
++  });
++  runtimeListener!(
++    {
++      type: "TAIGA_VOT_AUTH_DELIVER",
++      data: { state: "synthetic", code: "synthetic" },
++    },
++    { id: "wrong-extension" },
++    (response: unknown) => {
++      replies.push(response);
++    },
++  );
++  expect(received).toHaveLength(0);
++  expect(replies).toHaveLength(0);
++  runtimeListener!(
++    {
++      type: "TAIGA_VOT_AUTH_DELIVER",
++      data: { state: "synthetic", code: "synthetic" },
++    },
++    { id: "synthetic-extension" },
++    (response: unknown) => {
++      replies.push(response);
++    },
++  );
++  expect(received).toHaveLength(1);
++  expect(replies).toEqual([{ ok: true }]);
++  stop();
++});
++
++test("real auth entrypoints keep PKCE private and relay callback solely through runtime", async () => {
++  g.TAIGA_BUILD = true;
++  g.IS_EXTENSION = true;
++  g.sessionStorage = memoryStorage();
++  let publicMessages = 0,
++    closed = false;
++  g.opener = {
++    postMessage: () => {
++      publicMessages++;
++    },
++  };
++  g.close = () => {
++    closed = true;
++  };
++  g.self = g.top = {};
++  const link = new URL(await createAuthLink());
++  const state = link.searchParams.get("state")!;
++  expect(getAuthVerifier().length).toBeGreaterThan(30);
++  expect(sessionStorage.getItem("votYandexCodeVerifier")).toBeNull();
++  expect(sessionStorage.getItem("votYandexState")).toBeNull();
++  expect(messages[0]).toEqual({ type: "TAIGA_VOT_AUTH_REGISTER", state });
++  expect(JSON.stringify(messages[0])).not.toContain(getAuthVerifier());
++  g.location = new URL(
++    `https://oauth.yandex.ru/verification_code?state=${state}&code=synthetic-code`,
++  );
++  await handleAuthCallbackPage();
++  expect(messages.at(-1)).toEqual({
++    type: "TAIGA_VOT_AUTH_CALLBACK",
++    state,
++    code: "synthetic-code",
++  });
++  expect(publicMessages).toBe(0);
++  expect(closed).toBe(true);
++});
+diff --git a/tests/taiga-content-lifecycle.test.ts b/tests/taiga-content-lifecycle.test.ts
+new file mode 100644
+index 0000000..9efc7e1
+--- /dev/null
++++ b/tests/taiga-content-lifecycle.test.ts
+@@ -0,0 +1,33 @@
++import { afterEach, expect, test } from "bun:test";
++import { bindContentLifecycle } from "../src/bootstrap/contentLifecycle";
++const g = globalThis as any;
++const saved = {
++  taiga: g.TAIGA_BUILD,
++  ext: g.IS_EXTENSION,
++  bridge: g.__VOT_EXT_BRIDGE__instance,
++};
++afterEach(() => {
++  g.TAIGA_BUILD = saved.taiga;
++  g.IS_EXTENSION = saved.ext;
++  g.__VOT_EXT_BRIDGE__instance = saved.bridge;
++});
++test("content cleanup follows only its own private bridge retirement, once", async () => {
++  g.TAIGA_BUILD = true;
++  g.IS_EXTENSION = true;
++  let retired: (() => void) | undefined,
++    calls = 0;
++  g.__VOT_EXT_BRIDGE__instance = {
++    onRetire: (cb: () => void) => {
++      retired = cb;
++    },
++  };
++  bindContentLifecycle(async () => {
++    calls++;
++  });
++  globalThis.dispatchEvent?.(new Event("VOT_BRIDGE_DOWN"));
++  expect(calls).toBe(0);
++  retired?.();
++  retired?.();
++  await Promise.resolve();
++  expect(calls).toBe(1);
++});
+diff --git a/tests/taiga-content-script-order.test.ts b/tests/taiga-content-script-order.test.ts
+new file mode 100644
+index 0000000..ecbeca3
+--- /dev/null
++++ b/tests/taiga-content-script-order.test.ts
+@@ -0,0 +1,19 @@
++import { expect, test } from "bun:test";
++import { orderContentScripts } from "../src/extension/shared/content-script-order";
++
++test("restored tabs receive the media adapter before the private app, independent of manifest grouping", () => {
++  const entries = [
++    { js: ["content-scripts/content.js"], run_at: "document_end" },
++    {
++      js: ["content-scripts/bridge.js", "content-scripts/prelude.js"],
++      run_at: "document_start",
++    },
++    { js: ["content-scripts/page-media.js"], run_at: "document_start" },
++  ];
++  expect(orderContentScripts(entries).map((entry) => entry.js[0])).toEqual([
++    "content-scripts/page-media.js",
++    "content-scripts/bridge.js",
++    "content-scripts/content.js",
++  ]);
++  expect(entries[0].js[0]).toBe("content-scripts/content.js");
++});
+diff --git a/tests/taiga-dzen-embed.test.ts b/tests/taiga-dzen-embed.test.ts
+new file mode 100644
+index 0000000..be48747
+--- /dev/null
++++ b/tests/taiga-dzen-embed.test.ts
+@@ -0,0 +1,53 @@
++import { expect, test } from "bun:test";
++import { dzenEmbedVideoData } from "../src/core/dzenEmbed";
++import { VideoLifecycleController, type VideoLifecycleHost } from "../src/core/videoLifecycleController";
++
++const videoId = "61c5c9b96d42fa60b0c6f41b";
++const original = `https://dzen.ru/video/watch/${videoId}`;
++
++function fixture(links: string[], options: { ad?: boolean; embed?: boolean } = {}) {
++  const location = new URL(options.embed === false ? original : "https://dzen.ru/embed/v9RyWsCuJJHc");
++  const video = {
++    ownerDocument: { location },
++    closest: () => ({ matches: () => options.ad === true }),
++  } as unknown as HTMLVideoElement;
++  const container = {
++    querySelectorAll: () => links.map((href) => ({ href })),
++  } as unknown as HTMLElement;
++  return dzenEmbedVideoData(video, container);
++}
++
++test("Dzen embed resolves duplicate title links to the same clean source", () => {
++  expect(fixture([`${original}?from=embed`, `${original}/#start`])).toEqual({
++    videoId, url: original, host: "dzen",
++  });
++});
++
++test("Dzen embed refuses ad playback, foreign links and conflicting source IDs", () => {
++  expect(fixture([original], { ad: true })).toBeUndefined();
++  expect(fixture([original], { embed: false })).toBeUndefined();
++  expect(fixture([`https://elsewhere.test/video/watch/${videoId}`])).toBeUndefined();
++  expect(fixture([`https://name:password@dzen.ru/video/watch/${videoId}`])).toBeUndefined();
++  expect(fixture([original, "https://dzen.ru/video/watch/60d1f0bf5fc3481f3f910ed8"])).toBeUndefined();
++});
++
++test("Dzen stops active translation and hides the overlay while the same element plays an ad", async () => {
++  const actions: string[] = [];
++  const host = {
++    site: { host: "dzen" },
++    video: {
++      ownerDocument: { location: new URL("https://dzen.ru/embed/v9RyWsCuJJHc") },
++      closest: () => ({ matches: () => true }),
++    },
++    videoData: { videoId },
++    stopTranslation: () => { actions.push("stop translation"); },
++    resetSubtitlesWidget: () => { actions.push("clear subtitles"); },
++    uiManager: { votOverlayView: { overlayViewControls: {
++      setButtonHidden: (hidden: boolean) => { if (hidden) actions.push("hide button"); },
++      setMenuHidden: (hidden: boolean) => { if (hidden) actions.push("hide menu"); },
++    } } },
++  } as unknown as VideoLifecycleHost;
++  await new VideoLifecycleController(host).setCanPlay();
++  expect(host.videoData).toBeUndefined();
++  expect(actions).toEqual(["stop translation", "clear subtitles", "hide button", "hide menu"]);
++});
+diff --git a/tests/taiga-media-facade.test.ts b/tests/taiga-media-facade.test.ts
+new file mode 100644
+index 0000000..1ddf85d
+--- /dev/null
++++ b/tests/taiga-media-facade.test.ts
+@@ -0,0 +1,160 @@
++import { afterEach, expect, test } from "bun:test";
++import { installPageMediaServer } from "../src/extension/page-media/server";
++import { installPageMediaFacade } from "../src/extension/page-media/client";
++import {
++  MEDIA_REQUEST,
++  MEDIA_RESPONSE,
++  MEDIA_ROOTS,
++} from "../src/extension/page-media/protocol";
++
++const g = globalThis as any;
++const names = [
++  "document",
++  "HTMLElement",
++  "HTMLMediaElement",
++  "TAIGA_BUILD",
++  "IS_EXTENSION",
++  ...MEDIA_ROOTS,
++];
++const old = Object.fromEntries(
++  names.map((name) => [name, Object.getOwnPropertyDescriptor(g, name)]),
++);
++afterEach(() => {
++  for (const name of names) {
++    delete g[name];
++    if (old[name]) Object.defineProperty(g, name, old[name]!);
++  }
++  delete g[Symbol.for("taiga.vot.pageMediaFacade")];
++});
++
++test("isolated facades preserve current helper contracts without page object references", async () => {
++  class Element {
++    constructor(public id: string) {}
++    closest() {
++      return this;
++    }
++  }
++  class Media extends Element {}
++  const yt = new Element("movie_player"),
++    video = new Media("fixture_html5_api");
++  const doc = Object.assign(new EventTarget(), {
++    querySelector: (selector: string) =>
++      selector === "#movie_player"
++        ? yt
++        : selector.includes("video")
++          ? video
++          : null,
++    getElementById: (id: string) =>
++      id === "movie_player"
++        ? yt
++        : id === "fixture_html5_api" || id === "fixture"
++          ? video
++          : null,
++  });
++  Object.assign(g, {
++    document: doc,
++    HTMLElement: Element,
++    HTMLMediaElement: Media,
++    TAIGA_BUILD: true,
++    IS_EXTENSION: true,
++  });
++  const mainPlayer = {
++    getDuration: () => 151,
++    getAudioTrack: () => ({
++      getLanguageInfo: () => ({ id: "es.default" }),
++      captionTracks: [],
++    }),
++    getVideoData: () => ({ video_id: "owned" }),
++    getVolume: () => 42,
++    playerData: { audioTracks: ["owned"] },
++  };
++  const page = {
++    document: {
++      querySelector: (selector: string) =>
++        selector === "#movie_player"
++          ? mainPlayer
++          : {
++              id: "fixture_html5_api",
++              plyr: { source: "owned-plyr.mp4", duration: 151, media: {} },
++            },
++    },
++    ytcfg: { data_: { INNERTUBE_CLIENT_VERSION: "owned-client" } },
++    videojs: {
++      getPlayer: () => ({
++        id: () => "fixture",
++        duration: () => 151,
++        currentSources: () => [{ src: "owned-vjs.mp4" }],
++        options_: { courseId: "owned-course" },
++      }),
++    },
++    jwplayer: () => ({
++      getPlaylistItem: () => ({ file: "owned-jw.mp4" }),
++      getDuration: () => 151,
++    }),
++    Videoview: {
++      getPlayerObject: () => ({
++        vars: { md_title: "Owned VK", duration: 151 },
++      }),
++    },
++    player: { getManifest: () => ({ cid: 42, bvid: "owned" }) },
++    coursera: { courseId: () => "owned-course" },
++    SENTRY_RELEASE: { id: "owned-loom" },
++    appMediaViewer: {
++      live: false,
++      target: { message: { peerId: 7 } },
++      managers: {
++        appPeersManager: {
++          getPeerUsername: async (peer: number) =>
++            peer === 7 ? "owned-channel" : "forbidden",
++        },
++      },
++    },
++  };
++  installPageMediaServer(page);
++  installPageMediaFacade();
++  expect(g.ytcfg.get("INNERTUBE_CLIENT_VERSION")).toBe("owned-client");
++  expect((yt as any).getVideoData.call(undefined)).toEqual({
++    video_id: "owned",
++  });
++  expect((yt as any).getVolume()).toBe(42);
++  expect((yt as any).getDuration()).toBe(151);
++  expect((yt as any).getAudioTrack().getLanguageInfo().id).toBe("es.default");
++  expect((yt as any).pauseVideo).toBeUndefined();
++  expect((yt as any).playerData.audioTracks).toEqual(["owned"]);
++  expect(g.videojs.getPlayer(video).options_.courseId).toBe("owned-course");
++  expect(g.videojs.getPlayer("fixture").currentSources()[0].src).toBe(
++    "owned-vjs.mp4",
++  );
++  expect(g.jwplayer().getPlaylistItem().file).toBe("owned-jw.mp4");
++  expect(g.Videoview.getPlayerObject.call(undefined).vars.md_title).toBe(
++    "Owned VK",
++  );
++  expect(g.player.getManifest().cid).toBe(42);
++  expect((video as any).plyr.source).toBe("owned-plyr.mp4");
++  expect(g.coursera.courseId).toBe("owned-course");
++  expect(g.SENTRY_RELEASE.id).toBe("owned-loom");
++  expect(
++    await g.appMediaViewer.managers.appPeersManager.getPeerUsername(7),
++  ).toBe("owned-channel");
++  expect(
++    await g.appMediaViewer.managers.appPeersManager.getPeerUsername(8),
++  ).toBeUndefined();
++  const snapshot = (yt as any).getVideoData();
++  snapshot.video_id = "isolated-change";
++  expect(mainPlayer.getVideoData().video_id).toBe("owned");
++  // A page may forge its own metadata, but may not introduce prototype keys.
++  doc.addEventListener(MEDIA_REQUEST, (e: Event) => {
++    const id = JSON.parse((e as CustomEvent).detail).id;
++    doc.dispatchEvent(
++      new CustomEvent(MEDIA_RESPONSE, {
++        detail: JSON.stringify({
++          id,
++          ok: true,
++          payload: '{"__proto__":{"polluted":true}}',
++        }),
++      }),
++    );
++  });
++  expect(g.ytcfg.data_.INNERTUBE_CLIENT_VERSION).toBe("owned-client");
++  expect(({} as any).polluted).toBeUndefined();
++});
+diff --git a/tests/taiga-page-media.test.ts b/tests/taiga-page-media.test.ts
+new file mode 100644
+index 0000000..044f86c
+--- /dev/null
++++ b/tests/taiga-page-media.test.ts
+@@ -0,0 +1,122 @@
++import { expect, test } from "bun:test";
++import {
++  executeMediaRequest,
++  encodeMediaValue,
++} from "../src/extension/page-media/server";
++
++test("metadata adapter exposes only reviewed page media roots", () => {
++  const page = {
++    ytcfg: { data_: { INNERTUBE_CLIENT_VERSION: "fixture" } },
++    GM_getValue: () => "forbidden",
++  };
++  expect(
++    executeMediaRequest({ op: "snapshot", root: "ytcfg" }, page as any),
++  ).toEqual({ data_: { INNERTUBE_CLIENT_VERSION: "fixture" } });
++  for (const root of [
++    "GM_getValue",
++    "account",
++    "__proto__",
++    "constructor",
++    "ytcfg.data_",
++  ]) {
++    expect(() =>
++      executeMediaRequest({ op: "snapshot", root }, page as any),
++    ).toThrow();
++  }
++  expect(
++    executeMediaRequest({ op: "snapshot", root: "playerConfig" }, page as any),
++  ).toBeUndefined();
++});
++
++test("player calls are bound to a fixed YouTube element and reviewed methods", () => {
++  const player = {
++    value: 42,
++    getVolume() {
++      return this.value;
++    },
++  };
++  const page = {
++    document: {
++      querySelector: (s: string) => (s === "#movie_player" ? player : null),
++    },
++  };
++  expect(
++    executeMediaRequest(
++      {
++        op: "youtube",
++        selector: "#movie_player",
++        method: "getVolume",
++        args: [],
++      },
++      page as any,
++    ),
++  ).toBe(42);
++  expect(
++    executeMediaRequest(
++      { op: "youtubeHas", selector: "#movie_player", method: "pauseVideo" },
++      page as any,
++    ),
++  ).toBe(false);
++  for (const request of [
++    { op: "youtube", selector: "body", method: "getVolume", args: [] },
++    {
++      op: "youtube",
++      selector: "#movie_player",
++      method: "constructor",
++      args: [],
++    },
++    {
++      op: "youtube",
++      selector: "#movie_player",
++      method: "getVolume",
++      args: [() => {}],
++    },
++  ])
++    expect(() => executeMediaRequest(request, page as any)).toThrow();
++});
++
++test("media serialization rejects cycles, oversize values and prototype-bearing inputs", () => {
++  const cyclic: any = {};
++  cyclic.self = cyclic;
++  expect(() => encodeMediaValue(cyclic)).toThrow();
++  expect(() => encodeMediaValue("x".repeat(512 * 1024))).toThrow();
++  expect(() => encodeMediaValue("я".repeat(300 * 1024))).toThrow();
++  expect(() =>
++    encodeMediaValue(JSON.parse('{"__proto__":{"bad":true}}')),
++  ).toThrow();
++  expect(
++    JSON.parse(encodeMediaValue({ data: 2, fn: () => "never transferred" })),
++  ).toEqual({ data: 2 });
++});
++
++test("YouTube track identity survives JSON and switching resolves the real page track", () => {
++  const track = { wM: { getId: () => "es.1", getName: () => "Español" } };
++  let chosen: unknown;
++  const player = {
++    getAvailableAudioTracks: () => [track],
++    setAudioTrack: (t: unknown) => {
++      chosen = t;
++    },
++  };
++  const page = { document: { querySelector: () => player } };
++  const tracks: any = executeMediaRequest(
++    {
++      op: "youtube",
++      selector: "#movie_player",
++      method: "getAvailableAudioTracks",
++      args: [],
++    },
++    page as any,
++  );
++  expect(tracks[0].wM.id).toBe("es.1");
++  executeMediaRequest(
++    {
++      op: "youtube",
++      selector: "#movie_player",
++      method: "setAudioTrack",
++      args: [tracks[0]],
++    },
++    page as any,
++  );
++  expect(chosen).toBe(track);
++});
+diff --git a/tests/taiga-policy.test.ts b/tests/taiga-policy.test.ts
+new file mode 100644
+index 0000000..e217e4d
+--- /dev/null
++++ b/tests/taiga-policy.test.ts
+@@ -0,0 +1,112 @@
++import { afterEach, expect, test } from "bun:test";
++import { getDefaultSendErrorReports } from "../src/modules/telemetry/consent";
++const globals = globalThis as typeof globalThis & { TAIGA_BUILD?: boolean };
++globals.TAIGA_BUILD = true;
++const { VOTTranslationHandler } = await import(
++  "../src/core/translationHandler"
++);
++const { createDefaultSettings } = await import("../src/stores/settings");
++afterEach(() => {
++  globals.TAIGA_BUILD = true;
++});
++test("TAIGA disables reports even when a previous setting enabled them", async () => {
++  expect(await getDefaultSendErrorReports()).toBe(false);
++  expect(createDefaultSettings(false, true).sendErrorReports).toBe(false);
++});
++test("TAIGA defaults to Russian live voices and automatic foreign translation", () => {
++  const settings = createDefaultSettings();
++  expect(settings.responseLanguage).toBe("ru");
++  expect(settings.useLivelyVoice).toBe(true);
++  expect(settings.autoTranslate).toBe(true);
++  expect(settings.dontTranslateLanguages).toEqual(["ru"]);
++});
++function handler(translateVideo: (p: any) => Promise<any>) {
++  const instance = Object.create(VOTTranslationHandler.prototype) as any;
++  instance.videoHandler = {
++    data: { useLivelyVoice: true, account: { token: "synthetic-test-token" } },
++    votClient: { translateVideo },
++  };
++  return instance;
++}
++const args = {
++  videoData: { videoId: "synthetic" },
++  requestLang: "en",
++  responseLang: "ru",
++  translationHelp: null,
++  shouldSendFailedAudio: false,
++  livelyDisabled: false,
++  livelyVoiceAllowed: true,
++};
++test("TAIGA never retries rejected live voices as an ordinary voice", async () => {
++  const calls: boolean[] = [];
++  const instance = handler(async (p) => {
++    calls.push(p.extraOpts.useLivelyVoice);
++    if (p.extraOpts.useLivelyVoice)
++      throw new Error("Доступна только обычная озвучка");
++    return { translated: true };
++  });
++  await expect(
++    instance.requestTranslationWithLivelyFallback(args),
++  ).rejects.toThrow("обычная озвучка");
++  expect(calls).toEqual([true]);
++});
++test("TAIGA surfaces unsupported live voice before sending a downgraded request", async () => {
++  let called = false;
++  const instance = handler(async () => {
++    called = true;
++    return { translated: true };
++  });
++  await expect(
++    instance.requestTranslationWithLivelyFallback({
++      ...args,
++      livelyVoiceAllowed: false,
++    }),
++  ).rejects.toThrow();
++  expect(called).toBe(false);
++});
++test("TAIGA retains translated and preparing live responses", async () => {
++  for (const response of [
++    { translated: true, url: "https://example.com/voice.mp3" },
++    { translated: false, remainingTime: 30 },
++  ]) {
++    const instance = handler(async (p) => {
++      expect(p.extraOpts.useLivelyVoice).toBe(true);
++      return response;
++    });
++    const result = await instance.requestTranslationWithLivelyFallback(args);
++    expect(result.response).toEqual(response);
++    expect(result.useLivelyVoice).toBe(true);
++  }
++});
++test("TAIGA's Russian interface is bundled and makes no locale network requests", async () => {
++  const { localizationProvider } = await import(
++    "../src/localization/localizationProvider"
++  );
++  const originalFetch = globalThis.fetch;
++  let requests = 0;
++  globalThis.fetch = (async () => {
++    requests++;
++    throw new Error("offline fixture");
++  }) as typeof fetch;
++  try {
++    await localizationProvider.init();
++    await localizationProvider.update();
++    expect(localizationProvider.lang).toBe("ru");
++    expect(localizationProvider.get("translateVideo")).toBe("Перевести видео");
++    expect(requests).toBe(0);
++  } finally {
++    globalThis.fetch = originalFetch;
++  }
++});
++test("TAIGA asks for Yandex sign-in before sending a live-voice request", async () => {
++  let called = false;
++  const instance = handler(async () => {
++    called = true;
++    return { translated: true };
++  });
++  instance.videoHandler.data.account = undefined;
++  await expect(
++    instance.requestTranslationWithLivelyFallback(args),
++  ).rejects.toThrow("Яндекс");
++  expect(called).toBe(false);
++});
+diff --git a/tests/taiga-private-auth.test.ts b/tests/taiga-private-auth.test.ts
+new file mode 100644
+index 0000000..9ca7980
+--- /dev/null
++++ b/tests/taiga-private-auth.test.ts
+@@ -0,0 +1,61 @@
++import { afterEach, beforeEach, expect, test } from "bun:test";
++import {
++  saveAuthSession,
++  getAuthState,
++  getAuthVerifier,
++  clearAuthSession,
++} from "../src/modules/auth/private-session";
++import {
++  isOAuthCallbackURL,
++  validAuthState,
++} from "../src/extension/shared/auth-protocol";
++import { memoryStorage } from "./helpers/storage";
++
++const g = globalThis as any;
++const previous = {
++  taiga: g.TAIGA_BUILD,
++  ext: g.IS_EXTENSION,
++  storage: g.sessionStorage,
++};
++beforeEach(() => {
++  g.TAIGA_BUILD = true;
++  g.IS_EXTENSION = true;
++  g.sessionStorage = memoryStorage();
++});
++afterEach(() => {
++  clearAuthSession();
++  g.TAIGA_BUILD = previous.taiga;
++  g.IS_EXTENSION = previous.ext;
++  g.sessionStorage = previous.storage;
++});
++
++test("TAIGA PKCE state and verifier never enter page sessionStorage", () => {
++  g.TAIGA_BUILD = true;
++  g.IS_EXTENSION = true;
++  g.sessionStorage = memoryStorage();
++  saveAuthSession("synthetic-state", "synthetic-verifier");
++  expect(getAuthState()).toBe("synthetic-state");
++  expect(getAuthVerifier()).toBe("synthetic-verifier");
++  expect(sessionStorage.getItem("votYandexState")).toBeNull();
++  expect(sessionStorage.getItem("votYandexCodeVerifier")).toBeNull();
++  clearAuthSession();
++  expect(getAuthVerifier()).toBe("");
++  expect(getAuthState()).toBeUndefined();
++});
++test("callback issuer is exact HTTPS Yandex endpoint", () => {
++  expect(
++    isOAuthCallbackURL(
++      "https://oauth.yandex.ru/verification_code?code=synthetic",
++    ),
++  ).toBe(true);
++  for (const url of [
++    "http://oauth.yandex.ru/verification_code",
++    "https://oauth.yandex.ru.evil.invalid/verification_code",
++    "https://oauth.yandex.ru/verification_code/extra",
++    "https://oauth.yandex.ru:444/verification_code",
++    "https://attacker.invalid/verification_code",
++    "https://user:pass@oauth.yandex.ru/verification_code",
++  ])
++    expect(isOAuthCallbackURL(url)).toBe(false);
++  expect(validAuthState("__proto__")).toBe(false);
++});
+diff --git a/tests/taiga-private-transport.test.ts b/tests/taiga-private-transport.test.ts
+new file mode 100644
+index 0000000..5015bf7
+--- /dev/null
++++ b/tests/taiga-private-transport.test.ts
+@@ -0,0 +1,82 @@
++import { afterEach, expect, test } from "bun:test";
++import {
++  postToPage,
++  isSameWindowBridgeEvent,
++  listenForBridgeMessages,
++} from "../src/extension/shared/transport";
++import { TYPE_RES } from "../src/extension/shared/constants";
++
++const globals = globalThis as any;
++const previous = {
++  postMessage: globals.postMessage,
++  window: globals.window,
++  location: globals.location,
++  flag: globals.TAIGA_BUILD,
++  extension: globals.IS_EXTENSION,
++};
++afterEach(() => {
++  globals.postMessage = previous.postMessage;
++  globals.window = previous.window;
++  globals.location = previous.location;
++  globals.TAIGA_BUILD = previous.flag;
++  globals.IS_EXTENSION = previous.extension;
++});
++function isolatedBuild() {
++  globals.TAIGA_BUILD = true;
++  globals.IS_EXTENSION = true;
++  globals.window = {};
++  globals.location = { origin: "https://owned-fixture.invalid" };
++}
++
++test("TAIGA privileged responses never enter the public Window message channel", () => {
++  isolatedBuild();
++  const outgoing: unknown[] = [];
++  globals.postMessage = (message: unknown) => outgoing.push(message);
++  postToPage({
++    type: TYPE_RES,
++    id: "synthetic",
++    ok: true,
++    result: { marker: "not-a-credential" },
++  });
++  expect(outgoing).toHaveLength(0);
++});
++
++test("a same-window same-origin page event is not an authenticated TAIGA bridge event", () => {
++  isolatedBuild();
++  const forged = {
++    source: globals.window,
++    origin: globals.location.origin,
++    data: {
++      __VOT_EXT_BRIDGE__: true,
++      type: TYPE_RES,
++      id: "synthetic",
++      ok: true,
++      result: "not-a-credential",
++    },
++  };
++  expect(isSameWindowBridgeEvent(forged as MessageEvent)).toBe(false);
++});
++
++test("trusted isolated producers and listeners exchange private messages", () => {
++  isolatedBuild();
++  const received: unknown[] = [];
++  globals.postMessage = () => {
++    throw new Error("Public transport must not run");
++  };
++  const stop = listenForBridgeMessages((event) => {
++    if (isSameWindowBridgeEvent(event)) received.push(event.data.result);
++  });
++  try {
++    postToPage({
++      type: TYPE_RES,
++      id: "synthetic",
++      ok: true,
++      result: "private-marker",
++    });
++    expect(received).toEqual(["private-marker"]);
++  } finally {
++    stop();
++  }
++  postToPage({ type: TYPE_RES, id: "after-unsubscribe", result: "ignored" });
++  expect(received).toEqual(["private-marker"]);
++});
+diff --git a/tests/taiga-provider-voice.test.ts b/tests/taiga-provider-voice.test.ts
+new file mode 100644
+index 0000000..0ca982c
+--- /dev/null
++++ b/tests/taiga-provider-voice.test.ts
+@@ -0,0 +1,50 @@
++import { expect, test } from "bun:test";
++import { VOTNextWorkerProvider } from "@vot.js/core/providers/votworker";
++import { YandexProvider } from "@vot.js/core/providers/yandex";
++import { VideoTranslationStatus } from "@vot.js/core/types/providers/yandex";
++import { VideoTranslationResponse } from "@vot.js/shared/protos";
++import { withConfirmedLiveVoices } from "../src/core/taiga-provider-voice";
++
++function response(
++  status: VideoTranslationStatus,
++  isLivelyVoice: boolean,
++  url = "",
++): Response {
++  const body = VideoTranslationResponse.encode(
++    VideoTranslationResponse.fromPartial({ status, isLivelyVoice, url }),
++  ).finish();
++  return new Response(new Uint8Array(body));
++}
++
++for (const BaseProvider of [YandexProvider, VOTNextWorkerProvider]) {
++  const Provider = withConfirmedLiveVoices(BaseProvider);
++
++  test(`${BaseProvider.name} refuses an unconfirmed ready audio response`, async () => {
++    for (const status of [VideoTranslationStatus.FINISHED, VideoTranslationStatus.PART_CONTENT]) {
++      const provider = new Provider({
++        fetchFn: async () => response(status, false, "https://example.test/audio"),
++      });
++      await expect(
++        provider.request(provider.paths.videoTranslation, new Uint8Array()),
++      ).rejects.toThrow("Яндекс не подтвердил живые голоса");
++    }
++  });
++
++  test(`${BaseProvider.name} preserves confirmed audio, waiting and unrelated requests`, async () => {
++    const requests = [
++      response(VideoTranslationStatus.FINISHED, true, "https://example.test/audio"),
++      response(VideoTranslationStatus.WAITING, false),
++      new Response("unrelated endpoint"),
++    ];
++    const provider = new Provider({ fetchFn: async () => requests.shift()! });
++    for (const path of [
++      provider.paths.videoTranslation,
++      provider.paths.videoTranslation,
++      provider.paths.videoSubtitles,
++    ]) {
++      const result = await provider.request(path, new Uint8Array());
++      expect(result.success).toBe(true);
++      expect(result.data).toBeInstanceOf(ArrayBuffer);
++    }
++  });
++}
+diff --git a/tests/taiga-rutube-language.test.ts b/tests/taiga-rutube-language.test.ts
+new file mode 100644
+index 0000000..5fc3aa7
+--- /dev/null
++++ b/tests/taiga-rutube-language.test.ts
+@@ -0,0 +1,59 @@
++import { afterEach, beforeEach, describe, expect, test } from "bun:test";
++import { VOTVideoManager } from "../src/core/videoManager";
++import type { VideoHandler } from "../src/VideoHandler";
++
++const videoId = "1234567890abcdef1234567890abcdef";
++const sourceURL = "https://rutube.ru/video/";
++const previousWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
++const previousDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
++
++beforeEach(() => {
++  Object.defineProperty(globalThis, "window", {
++    configurable: true,
++    value: { location: new URL(sourceURL + videoId + "/") },
++  });
++  Object.defineProperty(globalThis, "document", {
++    configurable: true,
++    value: { referrer: "", title: "Русский заголовок страницы" },
++  });
++});
++
++afterEach(() => {
++  if (previousWindow) Object.defineProperty(globalThis, "window", previousWindow);
++  else Reflect.deleteProperty(globalThis, "window");
++  if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
++  else Reflect.deleteProperty(globalThis, "document");
++});
++
++function setupVideo() {
++  const handler = {
++    site: { host: "rutube", url: sourceURL },
++    video: { duration: 22.5 },
++    data: { dontTranslateLanguages: ["ru"] },
++    translateToLang: "ru",
++  } as unknown as VideoHandler;
++  return { handler, manager: new VOTVideoManager(handler) };
++}
++
++describe("Rutube source language", () => {
++  test("a Russian page title cannot stand in for the recorded audio language", async () => {
++    const { handler, manager } = setupVideo();
++    const data = await manager.getVideoData();
++    handler.videoData = data;
++    expect(data.detectedLanguage).toBe("auto");
++    await manager.ensureDetectedLanguageForTranslation(data);
++    expect(data.detectedLanguage).toBe("auto");
++    expect(await manager.videoValidator()).toBe(true);
++  });
++
++  test("the selected source language is honored and the Russian exclusion is retained", async () => {
++    const { handler, manager } = setupVideo();
++    manager.rememberUserLanguageSelection(videoId, "en");
++    const data = await manager.getVideoData();
++    handler.videoData = data;
++    expect(data.detectedLanguage).toBe("en");
++    expect(await manager.videoValidator()).toBe(true);
++    data.detectedLanguage = "ru";
++    await expect(manager.videoValidator()).rejects.toThrow();
++  });
++});
+diff --git a/tests/taiga-translation-clock.test.ts b/tests/taiga-translation-clock.test.ts
+new file mode 100644
+index 0000000..6fb706f
+--- /dev/null
++++ b/tests/taiga-translation-clock.test.ts
+@@ -0,0 +1,63 @@
++import { expect, test } from "bun:test";
++import { createTranslationClockCorrection } from "../src/videoHandler/translationClock";
++
++const running = {
++  currentTime: 11.3,
++  paused: false,
++  seeking: false,
++  ended: false,
++  readyState: 4,
++};
++
++function audioAt(currentTime: number) {
++  return {
++    ...running,
++    currentTime,
++    buffered: { length: 1, start: () => 0, end: () => 20 },
++  };
++}
++
++test("corrects a large running offset in either direction", () => {
++  for (const currentTime of [10.063, 12.35]) {
++    const audio = audioAt(currentTime);
++    createTranslationClockCorrection()(running, audio, 1000);
++    expect(audio.currentTime).toBe(running.currentTime);
++  }
++});
++
++test("keeps small differences and leaves unready, seeking or paused media alone", () => {
++  const correct = createTranslationClockCorrection();
++  const close = audioAt(11.14);
++  correct(running, close, 1000);
++  expect(close.currentTime).toBe(11.14);
++  for (const override of [
++    { paused: true },
++    { seeking: true },
++    { ended: true },
++    { readyState: 2 },
++    { currentTime: Number.NaN },
++  ]) {
++    const audio = audioAt(10.063);
++    correct({ ...running, ...override }, audio, 1000);
++    expect(audio.currentTime).toBe(10.063);
++
++    const unready = { ...audio, ...override };
++    correct(running, unready, 1000);
++    expect(unready.currentTime).toBe(override.currentTime ?? 10.063);
++  }
++});
++
++test("waits for the translated target to buffer and limits repeated corrections", () => {
++  const correct = createTranslationClockCorrection();
++  const audio = audioAt(10.063);
++  const unbuffered = { ...audio, buffered: { length: 1, start: () => 0, end: () => 11 } };
++  correct(running, unbuffered, 1000);
++  expect(unbuffered.currentTime).toBe(10.063);
++  correct(running, audio, 1000);
++  expect(audio.currentTime).toBe(running.currentTime);
++  audio.currentTime = 10.063;
++  correct(running, audio, 1750);
++  expect(audio.currentTime).toBe(10.063);
++  correct(running, audio, 2000);
++  expect(audio.currentTime).toBe(running.currentTime);
++});
+diff --git a/tests/taiga-vk-video-id.test.ts b/tests/taiga-vk-video-id.test.ts
+new file mode 100644
+index 0000000..44575b9
+--- /dev/null
++++ b/tests/taiga-vk-video-id.test.ts
+@@ -0,0 +1,17 @@
++import { expect, test } from "bun:test";
++import VKHelper from "@vot.js/ext/helpers/vk";
++
++test.each([
++  ["https://vkvideo.ru/video-7921969_456239953?autoplay=0", "video-7921969_456239953"],
++  ["https://vk.com/video12345_456239953", "video12345_456239953"],
++  ["https://vkvideo.ru/video-1234567890_456239953/", "video-1234567890_456239953"],
++  ["https://vkvideo.ru/clip-12345_678", "clip-12345_678"],
++  ["https://vkvideo.ru/video/playlists/42/video-7921969_456239953", "video-7921969_456239953"],
++  ["https://vkvideo.ru/playlist/42/video-7921969_456239953/", "video-7921969_456239953"],
++  ["https://vkvideo.ru/video-211722732_456239085", "video-211722732_456239085"],
++  ["https://vkvideo.ru/video_ext.php?oid=-7921969&id=456239953", "video-7921969_456239953"],
++  ["https://vk.com/?z=video-7921969_456239953%2Fvideos", "video-7921969_456239953"],
++  ["https://vkvideo.ru/video-7921969_456239953other", undefined],
++])("resolves VK video identity at %s", async (address, expected) => {
++  expect(await VKHelper.prototype.getVideoId(new URL(address))).toBe(expected);
++});
+diff --git a/tests/taiga-youtube-isolation.test.ts b/tests/taiga-youtube-isolation.test.ts
+new file mode 100644
+index 0000000..85397e5
+--- /dev/null
++++ b/tests/taiga-youtube-isolation.test.ts
+@@ -0,0 +1,51 @@
++import { expect, test } from "bun:test";
++import { mintPageOwnedPoToken } from "../src/extension/page-media/po-token";
++import { assertApiFreeRealm } from "../src/extension/youtube-solver/sandbox";
++import { solveYouTubeChallenges } from "../src/audioDownloader/strategies/webAbr";
++
++test("page playback attestation uses only the reviewed YouTube provider", async () => {
++  let received: unknown;
++  const page = {
++    location: { hostname: "www.youtube.com" },
++    bevasrsg: {
++      bevasrs: {
++        wpc: async () => ({
++          mws: async (binding: unknown) => {
++            received = binding;
++            return "synthetic-page-playback-token";
++          },
++        }),
++      },
++    },
++  };
++  expect(await mintPageOwnedPoToken(page, "owned-video-id")).toBe(
++    "synthetic-page-playback-token",
++  );
++  expect(received).toEqual({ c: "owned-video-id", mc: false, me: false });
++  await expect(
++    mintPageOwnedPoToken(
++      { ...page, location: { hostname: "youtube.com.attacker.invalid" } },
++      "owned",
++    ),
++  ).rejects.toThrow();
++  await expect(mintPageOwnedPoToken(page, "x".repeat(1025))).rejects.toThrow();
++});
++test("downloaded player code cannot execute in the isolated privileged application", () => {
++  const g = globalThis as any,
++    old = { taiga: g.TAIGA_BUILD, extension: g.IS_EXTENSION };
++  try {
++    g.TAIGA_BUILD = true;
++    g.IS_EXTENSION = true;
++    expect(() =>
++      solveYouTubeChallenges({} as Window, "this code must never execute"),
++    ).toThrow("API-less sandbox");
++  } finally {
++    g.TAIGA_BUILD = old.taiga;
++    g.IS_EXTENSION = old.extension;
++  }
++  expect(() =>
++    assertApiFreeRealm({ chrome: { runtime: { id: "extension" } } }),
++  ).toThrow();
++  expect(() => assertApiFreeRealm({ GM_getValue() {} })).toThrow();
++  expect(() => assertApiFreeRealm({})).not.toThrow();
++});
+diff --git a/tests/video-observer-binding.test.ts b/tests/video-observer-binding.test.ts
+index 37042c5..1f5c1c5 100644
+--- a/tests/video-observer-binding.test.ts
++++ b/tests/video-observer-binding.test.ts
+@@ -8,13 +8,19 @@ class AsyncEvent<T> {
+   addListener(listener: (value: T) => void | Promise<void>): void {
+     this.listener = listener;
+   }
++  removeListener(listener: (value: T) => void | Promise<void>): void {
++    if (this.listener === listener) this.listener = undefined;
++  }
+ 
+   async dispatch(value: T): Promise<void> {
+     await this.listener?.(value);
+   }
+ }
+ 
+-function createFixture(resolveVideoId: (video: HTMLVideoElement) => string) {
++function createFixture(
++  resolveVideoId: (video: HTMLVideoElement) => string,
++  init?: () => Promise<void>,
++) {
+   const added = new AsyncEvent<HTMLVideoElement>();
+   const removed = new AsyncEvent<HTMLVideoElement>();
+   const videos: HTMLVideoElement[] = [];
+@@ -25,7 +31,7 @@ function createFixture(resolveVideoId: (video: HTMLVideoElement) => string) {
+   const wrappers = new WeakMap<HTMLVideoElement, any>();
+   const handlers: any[] = [];
+ 
+-  bindObserverListeners({
++  const dispose = bindObserverListeners({
+     videoObserver: {
+       onVideoAdded: added,
+       onVideoRemoved: removed,
+@@ -40,7 +46,7 @@ function createFixture(resolveVideoId: (video: HTMLVideoElement) => string) {
+         video,
+         videoData: { videoId: resolveVideoId(video) },
+         active: true,
+-        init: async () => {},
++        init: init ?? (async () => {}),
+         setCanPlay: async () => {},
+         getVideoData: async () => undefined,
+         hasActiveSource() {
+@@ -60,7 +66,7 @@ function createFixture(resolveVideoId: (video: HTMLVideoElement) => string) {
+     resolveVideoId: async (_site, video) => resolveVideoId(video),
+   });
+ 
+-  return { added, container, handlers, removed, videos, wrappers };
++  return { added, container, handlers, removed, videos, wrappers, dispose };
+ }
+ 
+ function createVideo(isConnected: boolean): HTMLVideoElement {
+@@ -68,6 +74,42 @@ function createVideo(isConnected: boolean): HTMLVideoElement {
+ }
+ 
+ describe("video observer binding", () => {
++  test("retiring the extension releases active handlers and refuses later video events", async () => {
++    const fixture = createFixture(() => "owned-video");
++    const video = createVideo(true);
++    fixture.videos.push(video);
++    await fixture.added.dispatch(video);
++    expect(fixture.handlers).toHaveLength(1);
++    await fixture.dispose();
++    expect(fixture.handlers[0].released).toBe(true);
++    expect(fixture.wrappers.get(video)).toBeUndefined();
++    await fixture.added.dispatch(createVideo(true));
++    expect(fixture.handlers).toHaveLength(1);
++    await fixture.dispose();
++  });
++  test("retirement during async init releases resources created by the late completion", async () => {
++    let finish!: () => void;
++    const pending = new Promise<void>((resolve) => {
++      finish = resolve;
++    });
++    const fixture = createFixture(
++      () => "owned-video",
++      async () => {
++        await pending;
++        fixture.handlers[0].released = false;
++      },
++    );
++    const video = createVideo(true);
++    fixture.videos.push(video);
++    const adding = fixture.added.dispatch(video);
++    await Promise.resolve();
++    expect(fixture.handlers).toHaveLength(1);
++    await fixture.dispose();
++    finish();
++    await adding;
++    expect(fixture.handlers[0].released).toBe(true);
++    expect(fixture.wrappers.get(video)).toBeUndefined();
++  });
+   test("reuses an active handler when the old video element is removed", async () => {
+     const videoIds = new WeakMap<HTMLVideoElement, string>();
+     const fixture = createFixture((video) => videoIds.get(video) ?? "");
+diff --git a/wxt.config.ts b/wxt.config.ts
+index aeb5c41..81387a9 100644
+--- a/wxt.config.ts
++++ b/wxt.config.ts
+@@ -1,4 +1,5 @@
+ import { defineConfig } from "wxt";
++import { orderContentScripts } from "./src/extension/shared/content-script-order";
+ import headers from "./src/headers.json";
+ import { debugIdPlugin } from "./vite/lib/debug-id";
+ import { buildDefine, getBuildConfig, resolveDebugMode } from "./vite/lib/env";
+@@ -26,8 +27,7 @@ import {
+   solidPluginOptions,
+ } from "./vite/lib/vite-base-config";
+ 
+-const CHROME_EXTENSION_KEY =
+-  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA3IITn/V9BfBfaSk1oNpgoUNADzm15zSyWJ/a+bSnp5SkGAziTle3efpSWFTzpfmUnN+LyQeuXsgGqLJ6N8BeXA4g/Gh+J3gcZAgeSOaWmI7zbaXKrAyUo6irOyXaXNr4z+EuH6hqxNd7N5gv/XjaE0fGd9brepbKUoImFa5GnBE/xT6hnLPjwMYYO0tYBi7Om1Z2+Em4SvwixIK42cGxt0v6RwcE3isJ9Yt3Hm28fndfwaN6UO9C5NTXrYrlO2ivDX5njhjnVUXTM4oyy0NifcibYl0e2Au2e5xDLq0R7EkfWuW4mF3xzQi3D+R1A3pqAnMUIWDKt5bu8BmlhGzc3wIDAQAB";
++const CHROME_EXTENSION_KEY = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAm/U1q95Y5BKNXPlRe0eNyJqVk+a+8pIMBEHPPALH5q0CdYfEGKmH6wts1xOwiyVmC9uLR/5xxlTY2u1MpWuQAvblbpSiJ+wkGNb3rXztDRQT1/4yXazVcElZm96Pjlq4iotcsP67UIwxtDDEybiTsjIZrqUxfpmjiq+oMoqT0tprD/rqwEqOYj73DiOQq2XmR5hOhkOHXLBnoTkpV8DoaEtRVDKVSv2FKxjNdijiXz5lI9v5Xrr+ExrCPZhDJw1dEkG5fVzV9PorQVbPu7FuOxuPkP5NwsDbHwbjf3NV40HroMmnkLSpOk7lTMa/OT3L+G/Kwv7NN8A2dCewdxyOHQIDAQAB";
+ 
+ const extensionHeaders = headers as ExtensionHeaders;
+ 
+@@ -92,12 +92,14 @@ export default defineConfig({
+ 
+     // content_scripts `world: "MAIN"` requires Chrome 111+; older Chrome
+     // ignores the key and would run MAIN-world scripts in ISOLATED.
+-    const chromeManifest = { ...manifest, minimum_chrome_version: "111" };
++    const chromeManifest = { ...manifest, host_permissions: manifest.host_permissions.filter(host => !host.includes("ingest.nirel.cc")), name: "TAIGA · Перевод видео", version_name: "1.12.6-taiga.10", minimum_chrome_version: "111",
++      content_security_policy: { sandbox: "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'; connect-src 'none'; img-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'" },
++      web_accessible_resources: [...manifest.web_accessible_resources, { resources: ["youtube-solver.html", "chunks/youtube-solver-*.js"], matches: ["https://*.youtube.com/*", "https://*.youtube-nocookie.com/*"] }],
++    };
+     if (config.IS_STORE_BUILD) return chromeManifest;
+ 
+     return {
+       ...chromeManifest,
+-      update_url: `${getReleaseDownloadBase(config.REPO_BRANCH)}/update.xml`,
+       key: CHROME_EXTENSION_KEY,
+     };
+   },
+@@ -126,7 +128,7 @@ export default defineConfig({
+         dedupe: ["solid-js", "solid-js/web", "solid-js/store"],
+       },
+       css: sharedCssOptions,
+-      define: buildDefine({
++      define: { "globalThis.TAIGA_BUILD": true, ...buildDefine({
+         debug,
+         isExtension: true,
+         browser: env.browser === "firefox" ? "firefox" : "chrome",
+@@ -134,7 +136,7 @@ export default defineConfig({
+         repoBranch: getBuildConfig(env.mode).REPO_BRANCH,
+         version,
+         authors: String(headers.author || ""),
+-      }),
++      }) },
+       build: {
+         target: ["chrome106", "firefox106"],
+         cssMinify: "lightningcss",
+@@ -177,6 +179,7 @@ export default defineConfig({
+         return entry;
+       });
+       manifest.content_scripts.push(...directScripts);
++      manifest.content_scripts = orderContentScripts(manifest.content_scripts);
+     },
+     "build:done": async (wxt) => {
+       if (wxt.config.command !== "build") return;

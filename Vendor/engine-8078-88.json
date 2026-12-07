@@ -1,0 +1,7 @@
+{
+  "cef_branch": "8078",
+  "cef_commit": "cf671c072925b27823a61181152f4f288e8e4306",
+  "chromium_version": "156.0.8078.88",
+  "chromium_commit": "8954d18543712dc11b97c3aca0a6e714aa2d7dcd",
+  "depot_commit": "707864d01bd0887d7108718d066c8ecb75fc337f"
+}

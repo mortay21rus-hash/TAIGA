@@ -1,0 +1,260 @@
+diff --git a/libcef/browser/chrome/browser_delegate.h b/libcef/browser/chrome/browser_delegate.h
+--- a/libcef/browser/chrome/browser_delegate.h
++++ b/libcef/browser/chrome/browser_delegate.h
+@@ -35,6 +35,7 @@
+ 
+ namespace content {
+ struct GlobalRenderFrameHostId;
++class SessionStorageNamespaceHandle;
+ class WebContents;
+ }  // namespace content
+ 
+@@ -47,6 +48,13 @@
+ }
+ 
+ namespace cef {
++class BrowserDelegate;
++
++// Private embedder support; defaults to ordinary Chrome behavior without the
++// TAIGA switch and registered request-context preference. No vtable changes.
++scoped_refptr<content::SessionStorageNamespaceHandle>
++GetTAIGASessionStorageNamespace(BrowserDelegate* delegate, Profile* profile);
++void PreserveTAIGASessionStorage(Profile* profile);
+ 
+ // Delegate for the chrome Browser object. Lifespan is controlled by the Browser
+ // object. See the ChromeBrowserDelegate documentation for additional details.
+diff --git a/libcef/browser/chrome/chrome_browser_delegate.h b/libcef/browser/chrome/chrome_browser_delegate.h
+--- a/libcef/browser/chrome/chrome_browser_delegate.h
++++ b/libcef/browser/chrome/chrome_browser_delegate.h
+@@ -39,6 +39,7 @@
+ // but the Browser object will change when the tab is dragged between windows.
+ class ChromeBrowserDelegate : public cef::BrowserDelegate {
+  public:
++  std::string TAIGATabIDForInitialContents() const;
+   // The |create_params| and |opener| values are specified via the
+   // Browser::CreateParams passed to Browser::Create. |opener| will only be
+   // specified for certain special Browser types.
+diff --git a/libcef/browser/chrome/chrome_browser_delegate.cc b/libcef/browser/chrome/chrome_browser_delegate.cc
+--- a/libcef/browser/chrome/chrome_browser_delegate.cc
++++ b/libcef/browser/chrome/chrome_browser_delegate.cc
+@@ -5,8 +5,23 @@
+ #include "cef/libcef/browser/chrome/chrome_browser_delegate.h"
+ 
+ #include <memory>
++#include <map>
++#include <set>
+ 
+ #include "base/command_line.h"
++#include "base/containers/span.h"
++#include "base/functional/bind.h"
++#include "base/hash/sha1.h"
++#include "base/scoped_observation.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/supports_user_data.h"
++#include "chrome/browser/profiles/profile_observer.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/dom_storage_context.h"
++#include "content/public/browser/session_storage_namespace_handle.h"
++#include "content/public/browser/storage_partition.h"
+ 
+ #include "cef/libcef/browser/browser_contents_delegate.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+@@ -32,6 +47,135 @@
+ #include "include/cef_process_message.h"
+ #include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
+ 
++namespace {
++constexpr char kTAIGASessionTabs[] = "taiga.session_storage_tabs";
++const char kTAIGARegistryKey = 0;
++
++std::string NamespaceForTab(const std::string& tab_id) {
++  const std::string name = "TAIGA session namespace v1:" + tab_id;
++  const std::string hex = base::HexEncodeLower(base::SHA1Hash(base::as_byte_span(name)));
++  return hex.substr(0, 8) + "_" + hex.substr(8, 4) + "_" + hex.substr(12, 4) +
++         "_" + hex.substr(16, 4) + "_" + hex.substr(20, 12);
++}
++
++bool IsNamespaceID(const std::string& value) {
++  if (value.size() != 36) return false;
++  for (size_t i = 0; i < value.size(); ++i) {
++    if (i == 8 || i == 13 || i == 18 || i == 23) {
++      if (value[i] != '_' && value[i] != '-') return false;
++    } else if (!base::IsHexDigit(value[i])) {
++      return false;
++    }
++  }
++  return true;
++}
++
++// Holds lightweight native namespaces, never renderers or JavaScript values.
++// A lazy saved tab must be protected before Chrome scavenges unused namespaces.
++class TAIGASavedNamespaces final : public base::SupportsUserData::Data,
++                                   public ProfileObserver {
++ public:
++  explicit TAIGASavedNamespaces(Profile* profile) : profile_(profile) {
++    observation_.Observe(profile);
++    registrar_.Init(profile->GetPrefs());
++    registrar_.Add(kTAIGASessionTabs, base::BindRepeating(
++        &TAIGASavedNamespaces::Update, base::Unretained(this)));
++    Update();
++  }
++
++  scoped_refptr<content::SessionStorageNamespaceHandle> ForTab(
++      const std::string& tab_id) {
++    auto id = tab_ids_.find(tab_id);
++    return id == tab_ids_.end() ? nullptr : handles_.at(id->second);
++  }
++
++  void Preserve() {
++    for (const auto& [id, handle] : handles_) handle->SetShouldPersist(true);
++  }
++
++  void OnProfileWillBeDestroyed(Profile* profile) override {
++    registrar_.RemoveAll();
++    observation_.Reset();
++    Preserve();
++    handles_.clear();
++    profile_ = nullptr;
++  }
++
++ private:
++  void Update() {
++    const auto& tabs = profile_->GetPrefs()->GetDict(kTAIGASessionTabs);
++    if (tabs.size() > 4096) return;
++    std::map<std::string, std::string> tab_ids;
++    std::set<std::string> ids;
++    for (const auto [tab, value] : tabs) {
++      const auto* supplied = value.GetIfString();
++      if (tab.empty() || tab.size() > 512 || tab.find('\0') != std::string::npos ||
++          !supplied || (!supplied->empty() && !IsNamespaceID(*supplied))) return;
++      const std::string id = supplied->empty() ? NamespaceForTab(tab) : *supplied;
++      if (!ids.insert(id).second) return;
++      tab_ids.emplace(tab, id);
++    }
++    auto* context = profile_->GetDefaultStoragePartition()->GetDOMStorageContext();
++    std::map<std::string, scoped_refptr<content::SessionStorageNamespaceHandle>> next;
++    for (const auto& id : ids) {
++      auto found = handles_.find(id);
++      auto handle = found == handles_.end() ? context->RecreateSessionStorage(id) : found->second;
++      handle->SetShouldPersist(true);
++      next.emplace(id, std::move(handle));
++    }
++    for (const auto& [id, handle] : handles_) {
++      if (!ids.contains(id)) handle->SetShouldPersist(false);
++    }
++    handles_ = std::move(next);
++    tab_ids_ = std::move(tab_ids);
++    // Metadata must be queued for durable write before a renderer can commit
++    // new session data. This preference contains only trusted identifiers.
++    profile_->GetPrefs()->CommitPendingWrite();
++  }
++
++  raw_ptr<Profile> profile_;
++  PrefChangeRegistrar registrar_;
++  base::ScopedObservation<Profile, ProfileObserver> observation_{this};
++  std::map<std::string, std::string> tab_ids_;
++  std::map<std::string, scoped_refptr<content::SessionStorageNamespaceHandle>> handles_;
++};
++
++TAIGASavedNamespaces* SavedNamespaces(Profile* profile) {
++  if (!profile || profile->IsOffTheRecord() ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-session-storage-restore") ||
++      !profile->GetPrefs()->FindPreference(kTAIGASessionTabs)) return nullptr;
++  auto* registry = static_cast<TAIGASavedNamespaces*>(profile->GetUserData(&kTAIGARegistryKey));
++  if (!registry) {
++    auto owned = std::make_unique<TAIGASavedNamespaces>(profile);
++    registry = owned.get();
++    profile->SetUserData(&kTAIGARegistryKey, std::move(owned));
++  }
++  return registry;
++}
++}  // namespace
++
++scoped_refptr<content::SessionStorageNamespaceHandle>
++cef::GetTAIGASessionStorageNamespace(BrowserDelegate* delegate, Profile* profile) {
++  auto* registry = SavedNamespaces(profile);
++  if (!registry || !delegate || !delegate->IsViewsHosted()) return nullptr;
++  const auto id = static_cast<ChromeBrowserDelegate*>(delegate)->TAIGATabIDForInitialContents();
++  return id.empty() ? nullptr : registry->ForTab(id);
++}
++
++void cef::PreserveTAIGASessionStorage(Profile* profile) {
++  // Teardown must never create a new registry or observe a dying profile.
++  if (profile) {
++    auto* registry = static_cast<TAIGASavedNamespaces*>(profile->GetUserData(&kTAIGARegistryKey));
++    if (registry) registry->Preserve();
++  }
++}
++
++std::string ChromeBrowserDelegate::TAIGATabIDForInitialContents() const {
++  if (opener_host_ || browser_->tab_strip_model()->count() != 0 || !create_params_.extra_info ||
++      create_params_.extra_info->GetType("taigaTabId") != VTYPE_STRING) return {};
++  return create_params_.extra_info->GetString("taigaTabId").ToString();
++}
++
+ ChromeBrowserDelegate::ChromeBrowserDelegate(
+     Browser* browser,
+     const CefBrowserCreateParams& create_params,
+diff --git a/libcef/browser/chrome/chrome_browser_host_impl.cc b/libcef/browser/chrome/chrome_browser_host_impl.cc
+--- a/libcef/browser/chrome/chrome_browser_host_impl.cc
++++ b/libcef/browser/chrome/chrome_browser_host_impl.cc
+@@ -8,6 +8,7 @@
+ #include "base/notimplemented.h"
+ #include "cef/libcef/browser/browser_platform_delegate.h"
+ #include "cef/libcef/browser/chrome/browser_platform_delegate_chrome.h"
++#include "cef/libcef/browser/chrome/browser_delegate.h"
+ #include "cef/libcef/browser/chrome/browser_util.h"
+ #include "cef/libcef/browser/chrome/views/chrome_browser_view.h"
+ #include "cef/libcef/browser/chrome/views/chrome_browser_widget.h"
+@@ -138,6 +139,10 @@
+ 
+ void ChromeBrowserHostImpl::OnWebContentsDestroyed(
+     content::WebContents* web_contents) {
++  // Chrome has just classified the individual embedded window as a closed tab.
++  // The embedder's saved set controls which namespaces are still needed.
++  cef::PreserveTAIGASessionStorage(
++      Profile::FromBrowserContext(web_contents->GetBrowserContext()));
+   DestroyWebContents(web_contents);
+ 
+   if (!is_destroying_browser_) {
+diff --git a/libcef/browser/devtools/devtools_controller.cc b/libcef/browser/devtools/devtools_controller.cc
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -20,6 +20,7 @@
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+ #include "cef/libcef/browser/browser_host_base.h"
++#include "cef/include/cef_process_message.h"
+ #include "cef/libcef/browser/devtools/devtools_util.h"
+ #include "cef/libcef/browser/download_manager_delegate_impl.h"
+ #include "cef/libcef/browser/thread_util.h"
+@@ -367,6 +368,27 @@
+     const std::string& method,
+     const base::DictValue* params) {
+   CEF_REQUIRE_UIT();
++  // Browser-process metadata must not attach a renderer debugger or consume
++  // protocol request IDs. No website values cross this private notification.
++  if (method == "TAIGA.sessionStorageIdentity" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-session-storage-restore")) {
++    const auto* generation = params ? params->FindString("generation") : nullptr;
++    auto browser = CefBrowserHostBase::GetBrowserForContents(inspected_contents_);
++    if (generation && generation->size() <= 64 && browser &&
++        !inspected_contents_->GetBrowserContext()->IsOffTheRecord()) {
++      auto client = browser->GetClient();
++      auto frame = browser->GetMainFrame();
++      auto* storage = inspected_contents_->GetController().GetDefaultSessionStorageNamespace();
++      if (client && frame && storage) {
++        auto message = CefProcessMessage::Create("TAIGA.SessionStorageIdentity");
++        message->GetArgumentList()->SetString(0, *generation);
++        message->GetArgumentList()->SetString(1, storage->id());
++        client->OnProcessMessageReceived(browser, frame, PID_BROWSER, message);
++        return 1;
++      }
++    }
++    return 0;
++  }
+   if (!EnsureAgentHost()) {
+     return 0;
+   }

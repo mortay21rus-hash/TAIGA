@@ -1,0 +1,43 @@
+--- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
++++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
+@@ -680,6 +680,19 @@
+       cef_context = CefBrowserContext::FromCachePath(cache_path);
+     }
+   }
++  // Chrome can initialize its first regular profile before CEF registers a
++  // per-profile context. Inherit the global cookie policy for that early path;
++  // an existing explicit context continues to supply its own setting.
++  const bool persist_session_cookies =
++      cef_context ? cef_context->settings().persist_session_cookies
++                  : CefContext::Get()->settings().persist_session_cookies;
++  if (!in_memory && relative_partition_path.empty() &&
++      !Profile::FromBrowserContext(context)->IsOffTheRecord() &&
++      persist_session_cookies) {
++    network_context_params->restore_old_session_cookies = true;
++    network_context_params->persist_session_cookies = true;
++  }
++
+   network_context_params->cookieable_schemes =
+       cef_context ? cef_context->GetCookieableSchemes()
+                   : CefBrowserContext::GetGlobalCookieableSchemes();
+--- a/libcef/browser/chrome/chrome_browser_context.cc
++++ b/libcef/browser/chrome/chrome_browser_context.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ 
+ #include "base/threading/thread_restrictions.h"
++#include "cef/libcef/browser/context.h"
+ #include "cef/libcef/browser/net_service/proxy_url_loader_factory.h"
+ #include "cef/libcef/browser/prefs/browser_prefs.h"
+ #include "cef/libcef/browser/thread_util.h"
+@@ -51,6 +52,10 @@
+   if (!profile->IsOffTheRecord()) {
+     // Become the primary context associated with |cache_path|.
+     CefString(&settings.cache_path) = profile->GetPath().value();
++    // Chrome-created regular contexts have no explicit request settings yet.
++    // Preserve the application's cookie policy when wrapping the first profile.
++    settings.persist_session_cookies =
++        CefContext::Get()->settings().persist_session_cookies;
+   }
+ 
+   auto* new_context = new ChromeBrowserContext(settings);

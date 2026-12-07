@@ -1,0 +1,379 @@
+diff --git a/chrome/browser/download/download_core_service_impl.cc b/chrome/browser/download/download_core_service_impl.cc
+index 0ef340af00..fecb6ae055 100644
+--- a/chrome/browser/download/download_core_service_impl.cc
++++ b/chrome/browser/download/download_core_service_impl.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <memory>
+ 
++#include "base/command_line.h"
+ #include "base/feature_list.h"
+ #include "base/functional/callback.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -23,6 +24,7 @@
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_key.h"
+ #include "components/download/public/common/download_features.h"
++#include "components/download/public/common/download_item_impl.h"
+ #include "components/download/public/common/simple_download_manager_coordinator.h"
+ #include "components/history/core/browser/history_service.h"
+ #include "content/public/browser/download_manager.h"
+@@ -153,8 +155,17 @@ void DownloadCoreServiceImpl::CancelDownloads(
+   DownloadManager* download_manager = profile_->GetDownloadManager();
+   DownloadManager::DownloadVector downloads;
+   download_manager->GetAllDownloads(&downloads);
++  const bool preserve =
++      trigger == DownloadCoreService::CancelDownloadsTrigger::kShutdown &&
++      !profile_->IsOffTheRecord() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-resumable-shutdown");
+   for (auto& download : downloads) {
+     if (download->GetState() == download::DownloadItem::IN_PROGRESS) {
++      if (preserve &&
++          static_cast<download::DownloadItemImpl*>(download)->SuspendForShutdown()) {
++        continue;
++      }
+       download->Cancel(/*user_cancel=*/false);
+       if (trigger == DownloadCoreService::CancelDownloadsTrigger::kShutdown) {
+         manager_delegate_->OnDownloadCanceledAtShutdown(download);
+diff --git a/chrome/browser/download/download_target_determiner.cc b/chrome/browser/download/download_target_determiner.cc
+index 0e2ffe2ae7..fe149a614d 100644
+--- a/chrome/browser/download/download_target_determiner.cc
++++ b/chrome/browser/download/download_target_determiner.cc
+@@ -309,12 +309,19 @@ DownloadTargetDeterminer::Result
+   // If |virtual_path_| is content URI, there is no need to prompt the user.
+   no_prompt_needed |= virtual_path_.IsContentUri();
+ #endif
+-  if (!virtual_path_.empty() && no_prompt_needed && !is_forced_path) {
++  const bool preserved_destination =
++      is_resumption_ && virtual_path_.IsAbsolute() &&
++      download_->GetLastReason() ==
++          download::DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN;
++  if (!virtual_path_.empty() && (no_prompt_needed || preserved_destination) &&
++      !is_forced_path) {
+     // The download is being resumed and the user has already been prompted for
+     // a path. Assume that it's okay to overwrite the file if there's a conflict
+     // and reuse the selection.
+     confirmation_reason_ = NeedsConfirmation(virtual_path_);
+-    conflict_action_ = DownloadPathReservationTracker::OVERWRITE;
++    conflict_action_ = preserved_destination
++                           ? DownloadPathReservationTracker::UNIQUIFY
++                           : DownloadPathReservationTracker::OVERWRITE;
+     RecordDownloadPathGeneration(
+         DownloadPathGenerationEvent::USE_EXISTING_VIRTUAL_PATH, false);
+     containment_directory_ = virtual_path_.DirName();
+diff --git a/components/download/database/download_db_conversions.cc b/components/download/database/download_db_conversions.cc
+index cc73379fde..f7f9c1c997 100644
+--- a/components/download/database/download_db_conversions.cc
++++ b/components/download/database/download_db_conversions.cc
+@@ -224,6 +224,9 @@ download_pb::InProgressInfo DownloadDBConversions::InProgressInfoToProto(
+   proto.set_range_request_to(in_progress_info.range_request_to);
+   proto.set_fetched_via_service_worker(
+       in_progress_info.fetched_via_service_worker);
++  if (in_progress_info.taiga_resume_after_exit) {
++    proto.set_taiga_resume_after_exit(true);
++  }
+   return proto;
+ }
+ 
+@@ -286,6 +289,7 @@ InProgressInfo DownloadDBConversions::InProgressInfoFromProto(
+   if (proto.has_fetched_via_service_worker()) {
+     info.fetched_via_service_worker = proto.fetched_via_service_worker();
+   }
++  info.taiga_resume_after_exit = proto.taiga_resume_after_exit();
+ 
+   return info;
+ }
+diff --git a/components/download/database/in_progress/in_progress_info.cc b/components/download/database/in_progress/in_progress_info.cc
+index ef4fb2e9ab..7a3502c808 100644
+--- a/components/download/database/in_progress/in_progress_info.cc
++++ b/components/download/database/in_progress/in_progress_info.cc
+@@ -36,7 +36,8 @@ bool InProgressInfo::operator==(const InProgressInfo& other) const {
+          credentials_mode == other.credentials_mode &&
+          range_request_from == other.range_request_from &&
+          range_request_to == other.range_request_to &&
+-         fetched_via_service_worker == other.fetched_via_service_worker;
++         fetched_via_service_worker == other.fetched_via_service_worker &&
++         taiga_resume_after_exit == other.taiga_resume_after_exit;
+ }
+ 
+ }  // namespace download
+diff --git a/components/download/database/in_progress/in_progress_info.h b/components/download/database/in_progress/in_progress_info.h
+index 026a1802ef..7b7c8edf18 100644
+--- a/components/download/database/in_progress/in_progress_info.h
++++ b/components/download/database/in_progress/in_progress_info.h
+@@ -135,6 +135,9 @@ struct InProgressInfo {
+   // Persisted so that resume across browser restart still knows to restart
+   // (vs Range-resume) the download against the SW.
+   bool fetched_via_service_worker = false;
++
++  // The live download verified that its GET can reuse this partial file.
++  bool taiga_resume_after_exit = false;
+ };
+ 
+ }  // namespace download
+diff --git a/components/download/database/proto/download_entry.proto b/components/download/database/proto/download_entry.proto
+index 8d8ba4b5e7..f4f454a7bb 100644
+--- a/components/download/database/proto/download_entry.proto
++++ b/components/download/database/proto/download_entry.proto
+@@ -89,6 +89,7 @@ message InProgressInfo {
+   optional string serialized_embedder_download_data = 33;
+   reserved 34;
+   optional bool fetched_via_service_worker = 35;
++  optional bool taiga_resume_after_exit = 36;
+ }
+ 
+ // Stores various metadata related to a download.
+diff --git a/components/download/internal/common/download_db_cache.cc b/components/download/internal/common/download_db_cache.cc
+index fd8949806a..164e9f5e72 100644
+--- a/components/download/internal/common/download_db_cache.cc
++++ b/components/download/internal/common/download_db_cache.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "components/download/internal/common/download_db_cache.h"
+ 
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "components/download/database/download_db.h"
+@@ -41,6 +42,8 @@ ShouldUpdateDownloadDBResult ShouldUpdateDownloadDB(
+       previous_info ? previous_info->current_path : base::FilePath();
+ 
+   bool previous_paused = previous_info && previous_info->paused;
++  bool previous_resumable =
++      previous_info && previous_info->taiga_resume_after_exit;
+ 
+   std::optional<InProgressInfo> current_info;
+   if (current.download_info)
+@@ -60,6 +63,13 @@ ShouldUpdateDownloadDBResult ShouldUpdateDownloadDB(
+     interrupt_reason = current_info->interrupt_reason;
+   }
+ 
++  // Persist the first usable partial and any loss of eligibility now.
++  // The existing timer continues to coalesce ordinary progress updates.
++  if (previous_resumable !=
++      (current_info && current_info->taiga_resume_after_exit)) {
++    return ShouldUpdateDownloadDBResult::UPDATE_IMMEDIATELY;
++  }
++
+   // When download path is determined, Chrome should commit the history
+   // immediately. Otherwise the file will be left permanently on the external
+   // storage if Chrome crashes right away.
+@@ -70,6 +80,12 @@ ShouldUpdateDownloadDBResult ShouldUpdateDownloadDB(
+   if (previous.value() == current)
+     return ShouldUpdateDownloadDBResult::NO_UPDATE;
+ 
++  // A resumable orderly shutdown has no later timer tick to flush this
++  // checkpoint. Store it now with the final path, validators and byte count.
++  if (state == DownloadItem::DownloadState::INTERRUPTED &&
++      interrupt_reason == DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN)
++    return ShouldUpdateDownloadDBResult::UPDATE_IMMEDIATELY;
++
+   if (IsDownloadDone(url, state, interrupt_reason))
+     return ShouldUpdateDownloadDBResult::UPDATE_IMMEDIATELY;
+ 
+@@ -87,8 +103,14 @@ void CleanUpInProgressEntry(DownloadDBEntry* entry) {
+ 
+   if (in_progress_info->state == DownloadItem::DownloadState::IN_PROGRESS) {
+     in_progress_info->state = DownloadItem::DownloadState::INTERRUPTED;
++    // Use the existing manual-resume state for a verified on-disk checkpoint.
++    // Older entries and non-replayable requests keep the default crash policy.
+     in_progress_info->interrupt_reason =
+-        download::DOWNLOAD_INTERRUPT_REASON_CRASH;
++        in_progress_info->taiga_resume_after_exit &&
++                base::CommandLine::ForCurrentProcess()->HasSwitch(
++                    "taiga-resumable-shutdown")
++            ? DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN
++            : DOWNLOAD_INTERRUPT_REASON_CRASH;
+     // We should not trust the hash value for crashed in-progress download, as
+     // hash is not calculated for when download is in progress.
+     in_progress_info->hash = std::string();
+diff --git a/components/download/internal/common/download_item_impl.cc b/components/download/internal/common/download_item_impl.cc
+index 48b41ef91a..c26fec62dc 100644
+--- a/components/download/internal/common/download_item_impl.cc
++++ b/components/download/internal/common/download_item_impl.cc
+@@ -1429,6 +1429,31 @@ bool DownloadItemImpl::HasStrongValidators() const {
+   return !etag_.empty() || !last_modified_time_.empty();
+ }
+ 
++bool DownloadItemImpl::CanPreservePartial() const {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  return state_ == IN_PROGRESS_INTERNAL && download_file_ &&
++         last_request_was_get_ && GetURL().SchemeIsHTTPOrHTTPS() &&
++         HasStrongValidators() && GetReceivedBytes() > 0 &&
++         !request_info_.fetched_via_service_worker &&
++         request_info_.range_request_from == kInvalidRange &&
++         request_info_.range_request_to == kInvalidRange && !IsTemporary() &&
++         !IsTransient() && !IsDangerous() && !IsInsecure() &&
++         GetFullPath().IsAbsolute() && GetFullPath() != GetTargetFilePath() &&
++         GetFullPath().Extension() == FILE_PATH_LITERAL(".crdownload");
++}
++
++bool DownloadItemImpl::SuspendForShutdown() {
++  DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
++  if (!CanPreservePartial()) {
++    return false;
++  }
++  InterruptWithPartialState(GetReceivedBytes(), std::nullopt,
++                            DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN,
++                            /*preserve_for_shutdown=*/true);
++  UpdateObservers();
++  return true;
++}
++
+ void DownloadItemImpl::BindWakeLockProvider(
+     mojo::PendingReceiver<device::mojom::WakeLockProvider> receiver) {
+   if (delegate_)
+@@ -1680,6 +1705,7 @@ void DownloadItemImpl::Start(
+                          << ", state: " << DebugDownloadStateString(state_);
+   DVLOG(20) << __func__ << "() this=" << DebugString(true);
+   RecordDownloadCountWithSource(START_COUNT, download_source_);
++  last_request_was_get_ = new_create_info.method == "GET";
+ 
+   download_file_ = std::move(file);
+   job_ = DownloadJobFactory::CreateJob(
+@@ -2184,9 +2210,13 @@ void DownloadItemImpl::InterruptAndDiscardPartialState(
+ void DownloadItemImpl::InterruptWithPartialState(
+     int64_t bytes_so_far,
+     std::optional<crypto::hash::Hasher> hash_state,
+-    DownloadInterruptReason reason) {
++    DownloadInterruptReason reason,
++    bool preserve_for_shutdown) {
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+   DCHECK_NE(DOWNLOAD_INTERRUPT_REASON_NONE, reason);
++  DCHECK(!preserve_for_shutdown ||
++         reason == DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN);
++  const bool cancelled = IsCancellation(reason) && !preserve_for_shutdown;
+   DVLOG(20) << __func__
+             << "() reason:" << DownloadInterruptReasonToString(reason)
+             << " bytes_so_far:" << bytes_so_far
+@@ -2225,7 +2255,7 @@ void DownloadItemImpl::InterruptWithPartialState(
+       // current_path_ may be empty because it is possible for
+       // DownloadItem to receive a DestinationError prior to the
+       // download file initialization complete callback.
+-      if (!IsCancellation(reason)) {
++      if (!cancelled) {
+         UpdateProgress(bytes_so_far, 0);
+         SetHashState(std::move(hash_state));
+         deferred_interrupt_reason_ = reason;
+@@ -2251,7 +2281,7 @@ void DownloadItemImpl::InterruptWithPartialState(
+       DCHECK(!download_file_);
+       // The first non-cancel interrupt reason wins in cases where multiple
+       // things go wrong.
+-      if (!IsCancellation(reason))
++      if (!cancelled)
+         return;
+ 
+       last_reason_ = reason;
+@@ -2286,7 +2316,7 @@ void DownloadItemImpl::InterruptWithPartialState(
+   if (job_)
+     job_->Cancel(false);
+ 
+-  if (IsCancellation(reason)) {
++  if (cancelled) {
+     RecordDownloadCountWithSource(CANCELLED_COUNT, download_source_);
+     if (job_ && job_->IsParallelizable()) {
+       RecordParallelizableDownloadCount(CANCELLED_COUNT,
+diff --git a/components/download/internal/common/download_utils.cc b/components/download/internal/common/download_utils.cc
+index 468aa3905c..26a9dca7a8 100644
+--- a/components/download/internal/common/download_utils.cc
++++ b/components/download/internal/common/download_utils.cc
+@@ -11,6 +11,7 @@
+ #include <vector>
+ 
+ #include "base/bits.h"
++#include "base/command_line.h"
+ #include "base/files/file_util.h"
+ #include "base/format_macros.h"
+ #include "base/i18n/file_util_icu.h"
+@@ -641,6 +642,10 @@ DownloadDBEntry CreateDownloadDBEntryFromItem(const DownloadItemImpl& item) {
+   in_progress_info.range_request_to = range_request_offset.second;
+   in_progress_info.fetched_via_service_worker =
+       item.fetched_via_service_worker();
++  in_progress_info.taiga_resume_after_exit =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-resumable-shutdown") &&
++      item.CanPreservePartial();
+ 
+   download_info.in_progress_info = std::move(in_progress_info);
+ 
+@@ -745,11 +750,20 @@ ResumeMode GetDownloadResumeMode(const GURL& url,
+       restart_required = true;
+       break;
+ 
++    case DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN:
++      // Only a preserved interrupted item reaches here on an ordinary exit.
++      // Explicitly cancelled items are terminal regardless of this policy.
++      if (!restart_required &&
++          base::CommandLine::ForCurrentProcess()->HasSwitch(
++              "taiga-resumable-shutdown")) {
++        return ResumeMode::USER_CONTINUE;
++      }
++      return ResumeMode::INVALID;
++
+     case DOWNLOAD_INTERRUPT_REASON_NONE:
+     case DOWNLOAD_INTERRUPT_REASON_NETWORK_INVALID_REQUEST:
+     case DOWNLOAD_INTERRUPT_REASON_FILE_VIRUS_INFECTED:
+     case DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT:
+-    case DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN:
+     case DOWNLOAD_INTERRUPT_REASON_USER_CANCELED:
+     case DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED:
+     case DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED:
+diff --git a/components/download/public/common/download_item_impl.h b/components/download/public/common/download_item_impl.h
+index 2563d5ba32..57210d9676 100644
+--- a/components/download/public/common/download_item_impl.h
++++ b/components/download/public/common/download_item_impl.h
+@@ -309,6 +309,8 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
+   const std::string& GetLastModifiedTime() const override;
+   const std::string& GetETag() const override;
+   bool IsSavePackageDownload() const override;
++  bool CanPreservePartial() const;
++  bool SuspendForShutdown();
+   DownloadSource GetDownloadSource() const override;
+   const base::FilePath& GetFullPath() const override;
+   const base::FilePath& GetTargetFilePath() const override;
+@@ -662,7 +664,8 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
+   // interrupted download upon resumption.
+   void InterruptWithPartialState(int64_t bytes_so_far,
+                                  std::optional<crypto::hash::Hasher> hash_state,
+-                                 DownloadInterruptReason reason);
++                                 DownloadInterruptReason reason,
++                                 bool preserve_for_shutdown = false);
+ 
+   void UpdateProgress(int64_t bytes_so_far, int64_t bytes_per_sec);
+ 
+@@ -742,6 +745,7 @@ class COMPONENTS_DOWNLOAD_EXPORT DownloadItemImpl
+   void UpdateRenameProgress(int64_t bytes_so_far, int64_t bytes_per_sec);
+ 
+   RequestInfo request_info_;
++  bool last_request_was_get_ = false;
+ 
+   // GUID to identify the download, generated by
+   // |base::Uuid::GenerateRandomV4().AsLowercaseString| in download item, or
+diff --git a/content/browser/download/download_manager_impl.cc b/content/browser/download/download_manager_impl.cc
+index 26a84ddd62..ee53da960c 100644
+--- a/content/browser/download/download_manager_impl.cc
++++ b/content/browser/download/download_manager_impl.cc
+@@ -7,6 +7,7 @@
+ #include <iterator>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/debug/alias.h"
+ #include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+@@ -728,6 +729,14 @@ void DownloadManagerImpl::Shutdown() {
+     return;
+   shutdown_needed_ = false;
+ 
++  if (!browser_context_->IsOffTheRecord() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-resumable-shutdown")) {
++    for (const auto& [guid, item] : downloads_by_guid_) {
++      item->SuspendForShutdown();
++    }
++  }
++
+   for (auto& observer : observers_)
+     observer.ManagerGoingDown(this);
+   // TODO(benjhayden): Consider clearing observers_.

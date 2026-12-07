@@ -1,0 +1,134 @@
+diff --git a/components/viz/service/display/display.cc b/components/viz/service/display/display.cc
+index 366fa5bf59f..4f6c47a1ab0 100644
+--- a/components/viz/service/display/display.cc
++++ b/components/viz/service/display/display.cc
+@@ -427,6 +427,14 @@ void Display::SetVisible(bool visible) {
+     renderer_->SetVisible(visible);
+   if (scheduler_)
+     scheduler_->SetVisible(visible);
++#if BUILDFLAG(IS_MAC)
++  if (visible_ && !visible && aggregator_ &&
++      features::ShouldDiscardVizBufferQueueOnVisibilityChange()) {
++    DisplayResourceProvider::ScopedBatchReturnResources returner(
++        resource_provider_.get(), /*allow_access_to_gpu_thread=*/true);
++    aggregator_->ReleaseImportsForHiddenDisplay();
++  }
++#endif
+   visible_ = visible;
+ 
+   if (!visible) {
+diff --git a/components/viz/service/display/surface_aggregator.cc b/components/viz/service/display/surface_aggregator.cc
+index 983b2d0baeb..7527a9afde4 100644
+--- a/components/viz/service/display/surface_aggregator.cc
++++ b/components/viz/service/display/surface_aggregator.cc
+@@ -2449,6 +2449,14 @@ bool SurfaceAggregator::HasFrameAnnotator() const {
+   return !!frame_annotator_;
+ }
+ 
++void SurfaceAggregator::ReleaseImportsForHiddenDisplay() {
++  DCHECK(!is_inside_aggregate_);
++  // Returning resources may destroy surfaces. Remove them from the map
++  // before destroying the resolved frames and invoking return callbacks.
++  decltype(resolved_frames_) released_frames;
++  released_frames.swap(resolved_frames_);
++}
++
+ void SurfaceAggregator::SetFrameAnnotator(
+     std::unique_ptr<FrameAnnotator> frame_annotator) {
+   DCHECK(!frame_annotator_);
+diff --git a/components/viz/service/display/surface_aggregator.h b/components/viz/service/display/surface_aggregator.h
+index aef13e755ff..a8872afb320 100644
+--- a/components/viz/service/display/surface_aggregator.h
++++ b/components/viz/service/display/surface_aggregator.h
+@@ -126,6 +126,10 @@ class VIZ_SERVICE_EXPORT SurfaceAggregator : public SurfaceObserver {
+   // them.
+   bool ForceReleaseResourcesIfNeeded(const SurfaceId& surface_id);
+ 
++  // An invisible display will not aggregate another frame to return its
++  // imported resources. Release those references while keeping the surfaces.
++  void ReleaseImportsForHiddenDisplay();
++
+   bool HasFrameAnnotator() const;
+   void SetFrameAnnotator(std::unique_ptr<FrameAnnotator> frame_annotator);
+   void DestroyFrameAnnotator();
+diff --git a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+--- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
++++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+@@ -357,6 +357,13 @@
+ 
+ void RootCompositorFrameSinkImpl::SetDisplayVisible(bool visible) {
+   display_->SetVisible(visible);
++#if BUILDFLAG(IS_MAC)
++  if (!visible && display_->CurrentSurfaceId().is_valid() &&
++      features::ShouldDiscardVizBufferQueueOnVisibilityChange()) {
++    const SurfaceId surface_id = display_->CurrentSurfaceId();
++    support_->frame_sink_manager()->EvictSurfaces({surface_id});
++  }
++#endif
+ }
+ 
+ void RootCompositorFrameSinkImpl::Resize(const gfx::Size& size) {
+diff --git a/ui/views/cocoa/native_widget_mac_ns_window_host.mm b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+--- a/ui/views/cocoa/native_widget_mac_ns_window_host.mm
++++ b/ui/views/cocoa/native_widget_mac_ns_window_host.mm
+@@ -24,6 +24,7 @@
+ #include "components/remote_cocoa/browser/ns_view_ids.h"
+ #include "components/remote_cocoa/browser/window.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window.mojom.h"
++#include "components/viz/common/features.h"
+ #include "mojo/public/cpp/bindings/self_owned_associated_receiver.h"
+ #include "ui/accelerated_widget_mac/window_resize_helper_mac.h"
+ #include "ui/accessibility/accessibility_features.h"
+@@ -1139,6 +1140,12 @@
+   if (visible) {
+     if (base::FeatureList::IsEnabled(
+             views::features::kNotifyCompositorOfWindowVisibilityOnMacOs)) {
++      if (!was_layer_visible && !compositor_->compositor()->IsVisible() &&
++          ::features::ShouldDiscardVizBufferQueueOnVisibilityChange()) {
++        // Restart frame submission after Viz retired the hidden window's
++        // previous root surface. The window's size and scale remain the same.
++        compositor_->RegenerateSurfaceId();
++      }
+       compositor_->compositor()->SetVisible(true);
+     }
+     compositor_->Unsuspend();
+diff --git a/ui/compositor/recyclable_compositor_mac.h b/ui/compositor/recyclable_compositor_mac.h
+--- a/ui/compositor/recyclable_compositor_mac.h
++++ b/ui/compositor/recyclable_compositor_mac.h
+@@ -53,6 +53,9 @@
+                      int64_t display_id,
+                      float refresh_rate);
+ 
++  // Resume drawing into a fresh surface at the existing size and scale.
++  void RegenerateSurfaceId();
++
+  private:
+   // Invalidate the compositor's surface information.
+   void InvalidateSurface();
+diff --git a/ui/compositor/recyclable_compositor_mac.cc b/ui/compositor/recyclable_compositor_mac.cc
+--- a/ui/compositor/recyclable_compositor_mac.cc
++++ b/ui/compositor/recyclable_compositor_mac.cc
+@@ -72,15 +72,18 @@
+   if (size_pixels != size_pixels_ || scale_factor != scale_factor_) {
+     size_pixels_ = size_pixels;
+     scale_factor_ = scale_factor;
+-    local_surface_id_allocator_.GenerateId();
+-    viz::LocalSurfaceId local_surface_id =
+-        local_surface_id_allocator_.GetCurrentLocalSurfaceId();
+-    compositor()->SetScaleAndSize(scale_factor_, size_pixels_,
+-                                  local_surface_id);
++    RegenerateSurfaceId();
+   }
+   compositor()->SetDisplayColorSpaces(display_color_spaces);
+   compositor()->SetVSyncDisplayID(display_id);
+   compositor()->UpdateRefreshRate(refresh_rate);
++}
++
++void RecyclableCompositorMac::RegenerateSurfaceId() {
++  local_surface_id_allocator_.GenerateId();
++  compositor()->SetScaleAndSize(
++      scale_factor_, size_pixels_,
++      local_surface_id_allocator_.GetCurrentLocalSurfaceId());
+ }
+ 
+ void RecyclableCompositorMac::InvalidateSurface() {

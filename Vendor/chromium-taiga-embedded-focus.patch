@@ -1,0 +1,17 @@
+--- a/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.mm
++++ b/components/remote_cocoa/app_shim/native_widget_ns_window_bridge.mm
+@@ -1077,7 +1077,13 @@
+     // reversed while the app is inactive, AppKit will not send
+     // NSWindowDidBecomeKeyNotification, causing Widget::IsActive() to
+     // incorrectly return false.
+-    if (![window_ activationIndependence]) {
++    // The embedder owns activation for its browser surfaces. Use their
++    // identity because this visibility transition can change parentage.
++    const bool taiga_embedded_window =
++        [window_.identifier hasPrefix:@"app.taiga.browser.embedded-surface."] &&
++        base::CommandLine::ForCurrentProcess()->HasSwitch(
++            "taiga-native-browser-chrome");
++    if (![window_ activationIndependence] && !taiga_embedded_window) {
+       [NSApp activateIgnoringOtherApps:YES];
+     }
+     [window_ makeKeyAndOrderFront:nil];

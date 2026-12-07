@@ -1,0 +1,68 @@
+--- a/content/common/frame.mojom
++++ b/content/common/frame.mojom
+@@ -425,6 +425,10 @@
+ // KEEP THE COMMIT FUNCTIONS IN SYNC in content/common/navigation_client.mojom.
+ // These will eventually be removed from Frame.
+ interface Frame {
++  // Flush current scroll/form/history state before an embedder memory discard.
++  // The associated reply follows FrameHost.UpdateState on the ordered channel.
++  FlushStateForMemory() => (bool flushed);
++
+   // Tells the renderer that a same-document navigation should be committed.
+   // The renderer will return a status value indicating whether the commit
+   // could proceed as expected or not. In particular, it might be necessary to
+--- a/content/renderer/render_frame_impl.h
++++ b/content/renderer/render_frame_impl.h
+@@ -892,6 +892,7 @@
+       std::unique_ptr<blink::PendingURLLoaderFactoryBundle>
+           subresource_loader_factories) override;
+   void SetWantErrorMessageStackTrace() override;
++  void FlushStateForMemory(FlushStateForMemoryCallback callback) override;
+   void Unload(
+       bool is_loading,
+       blink::mojom::FrameReplicationStatePtr replicated_frame_state,
+--- a/content/renderer/render_frame_impl.cc
++++ b/content/renderer/render_frame_impl.cc
+@@ -2391,6 +2391,16 @@
+                                 save_with_empty_url);
+ }
+ 
++void RenderFrameImpl::FlushStateForMemory(FlushStateForMemoryCallback callback) {
++  if (!frame_) {
++    std::move(callback).Run(false);
++    return;
++  }
++  frame_->UpdateCurrentHistoryItem();
++  SendUpdateState();
++  std::move(callback).Run(true);
++}
++
+ void RenderFrameImpl::SetWantErrorMessageStackTrace() {
+   want_error_message_stack_trace_ = true;
+   GetAgentGroupScheduler().Isolate()->SetCaptureStackTraceForUncaughtExceptions(
+--- a/content/browser/renderer_host/render_frame_host_impl.h
++++ b/content/browser/renderer_host/render_frame_host_impl.h
+@@ -1591,6 +1591,9 @@
+   const mojo::AssociatedRemote<blink::mojom::LocalFrame>&
+   GetAssociatedLocalFrame();
+ 
++  // Sends a bounded embedder-requested state flush to this live document.
++  void FlushStateForMemory(base::OnceCallback<void(bool)> callback);
++
+   // Returns the AgentSchedulingGroupHost associated with this
+   // RenderFrameHostImpl.
+   virtual AgentSchedulingGroupHost& GetAgentSchedulingGroup();
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -20473,6 +20473,11 @@
+       weak_ptr_factory_.GetWeakPtr());
+ }
+ 
++void RenderFrameHostImpl::FlushStateForMemory(
++    base::OnceCallback<void(bool)> callback) {
++  GetMojomFrameInRenderer()->FlushStateForMemory(std::move(callback));
++}
++
+ void RenderFrameHostImpl::MaybeNotifyDiscardedFrame() {
+   if (on_discarded_cb_) {
+     std::move(on_discarded_cb_).Run();

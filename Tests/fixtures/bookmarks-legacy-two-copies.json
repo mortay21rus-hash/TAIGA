@@ -1,0 +1,49 @@
+{
+  "bookmarks" : [
+    {
+      "folderID" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "id" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-512d797a9c7e398d53f8590295c45889742d0220dc410d7716274d1e0d4ae589",
+      "title" : "Shared",
+      "url" : "https:\/\/example.test\/shared"
+    },
+    {
+      "folderID" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "id" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-5f374f7d1d89799fe4bd9ad762a2d817e96d92a1494cc5cca95a653e63e55877",
+      "title" : "Shared",
+      "url" : "https:\/\/example.test\/shared"
+    },
+    {
+      "folderID" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "id" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-512d797a9c7e398d53f8590295c45889742d0220dc410d7716274d1e0d4ae589",
+      "title" : "Shared",
+      "url" : "https:\/\/example.test\/shared"
+    },
+    {
+      "folderID" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "id" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-5f374f7d1d89799fe4bd9ad762a2d817e96d92a1494cc5cca95a653e63e55877",
+      "title" : "Shared",
+      "url" : "https:\/\/example.test\/shared"
+    }
+  ],
+  "folders" : [
+    {
+      "id" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "title" : "Imported"
+    },
+    {
+      "id" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-7598139d20689d3343cda475510650c6609f5c3d0856a61f857929a9c0f79612",
+      "parentID" : "import-a18490f1f5c9402855781dbffb2b3ec0a60e8b386c3fef3546e456b6c81b101b-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "title" : "Empty"
+    },
+    {
+      "id" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "title" : "Imported"
+    },
+    {
+      "id" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-7598139d20689d3343cda475510650c6609f5c3d0856a61f857929a9c0f79612",
+      "parentID" : "import-2ee4fba9b715c77aa3b62fd1e2d20adbae3d2d41e9299de2aa0eb8234f9c1170-227686ed14de504e665a95f430a620a74f7edc45997b9c1c784c6bb3097dfe36",
+      "title" : "Empty"
+    }
+  ],
+  "version" : 1
+}

@@ -1,0 +1,15 @@
+--- a/chrome/browser/sessions/session_service.cc
++++ b/chrome/browser/sessions/session_service.cc
+@@ -594,6 +594,12 @@
+ bool SessionService::RestoreIfNecessary(const StartupTabs& startup_tabs,
+                                         BrowserWindowInterface* browser,
+                                         bool restore_apps) {
++  // TAIGA restores its own native session, including unloaded tabs. Restoring
++  // Chrome's parallel journal creates duplicate windows and exposes hidden
++  // control surfaces after a crash. Keep cookie/startup preferences intact.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-native-session")) {
++    return false;
++  }
+   if (ShouldRestore(browser)) {
+     // We're going from no tabbed browsers to a tabbed browser (and not in
+     // process startup), restore the last session.

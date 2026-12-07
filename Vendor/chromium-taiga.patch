@@ -1,0 +1,316 @@
+diff --git a/chrome/browser/devtools/chrome_devtools_session.cc b/chrome/browser/devtools/chrome_devtools_session.cc
+index a93a5d26c1..85145e76c6 100644
+--- a/chrome/browser/devtools/chrome_devtools_session.cc
++++ b/chrome/browser/devtools/chrome_devtools_session.cc
+@@ -102,7 +102,10 @@ ChromeDevToolsSession::ChromeDevToolsSession(
+       channel->GetClient()->IsTrusted()) {
+     extensions_handler_ = std::make_unique<ExtensionsHandler>(
+         dispatcher(), agent_host->GetId(),
+-        agent_host->GetType() == content::DevToolsAgentHost::kTypeBrowser);
++        agent_host->GetType() == content::DevToolsAgentHost::kTypeBrowser ||
++            (channel->GetClient()->IsTrusted() &&
++             base::CommandLine::ForCurrentProcess()->HasSwitch(
++                 "taiga-browser-control")));
+   }
+   if (IsDomainAvailableToUntrustedClient<EmulationHandler>() ||
+       channel->GetClient()->IsTrusted()) {
+diff --git a/chrome/browser/devtools/protocol/extensions_handler.cc b/chrome/browser/devtools/protocol/extensions_handler.cc
+index 08de746ed0..12736addd2 100644
+--- a/chrome/browser/devtools/protocol/extensions_handler.cc
++++ b/chrome/browser/devtools/protocol/extensions_handler.cc
+@@ -7,6 +7,7 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -29,6 +30,14 @@
+ 
+ namespace {
+ 
++content::BrowserContext* ContextForExtensionTarget(const std::string& id) {
++  auto host = content::DevToolsAgentHost::GetForId(id);
++  if (host && host->GetBrowserContext()) {
++    return host->GetBrowserContext();
++  }
++  return DevToolsBrowserContextManager::GetInstance().GetDefaultBrowserContext();
++}
++
+ // Gets an extension with ID `id`. If no extension is found, returns a
+ // std::nullopt.
+ std::optional<const extensions::Extension*> GetExtension(
+@@ -188,11 +197,19 @@ protocol::DispatchResponse ExtensionsHandler::TriggerAction(
+   BrowserWindowInterface* browser =
+       extensions::browser_window_util::GetBrowserForTabContents(*web_contents);
+ 
++  if (!browser) {
++    return protocol::Response::ServerError("Tab has no browser window.");
++  }
+   ExtensionsContainer* extension_container =
+       ExtensionsContainer::From(*browser);
+-
++  if (!extension_container) {
++    return protocol::Response::ServerError("Browser has no extension actions.");
++  }
+   ToolbarActionViewModel* extension_model =
+       extension_container->GetActionForId(extension_id);
++  if (!extension_model) {
++    return protocol::Response::ServerError("Extension action is not available.");
++  }
+ 
+   extension_model->ExecuteUserAction(
+       ExtensionActionViewModel::InvocationSource::kCdp);
+@@ -220,8 +237,7 @@ void ExtensionsHandler::LoadUnpacked(
+     return;
+   }
+ 
+-  content::BrowserContext* context =
+-      DevToolsBrowserContextManager::GetInstance().GetDefaultBrowserContext();
++  content::BrowserContext* context = ContextForExtensionTarget(target_id_);
+   DCHECK(context);
+   scoped_refptr<extensions::UnpackedInstaller> installer(
+       extensions::UnpackedInstaller::Create(context));
+@@ -229,7 +245,10 @@ void ExtensionsHandler::LoadUnpacked(
+   if (enable_in_incognito.has_value()) {
+     installer->set_allow_incognito_access(enable_in_incognito.value());
+   }
+-  installer->set_installed_via_cdp(true);
++  // TAIGA intentionally installs user-selected packages persistently. Default
++  // CDP installations are removed by ExtensionPrefs at the next startup.
++  installer->set_installed_via_cdp(
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-browser-control"));
+   installer->set_completion_callback(
+       base::BindOnce(&ExtensionsHandler::OnLoaded, weak_factory_.GetWeakPtr(),
+                      std::move(callback)));
+@@ -255,8 +274,7 @@ protocol::Response ExtensionsHandler::GetExtensions(
+   if (!allow_loading_extensions_) {
+     return protocol::Response::ServerError("Method not available.");
+   }
+-  content::BrowserContext* context =
+-      DevToolsBrowserContextManager::GetInstance().GetDefaultBrowserContext();
++  content::BrowserContext* context = ContextForExtensionTarget(target_id_);
+ 
+   if (!context) {
+     return protocol::Response::ServerError("Could not find browser context.");
+@@ -300,8 +318,7 @@ void ExtensionsHandler::Uninstall(const protocol::String& id,
+     return;
+   }
+ 
+-  content::BrowserContext* context =
+-      DevToolsBrowserContextManager::GetInstance().GetDefaultBrowserContext();
++  content::BrowserContext* context = ContextForExtensionTarget(target_id_);
+   DCHECK(context);
+   extensions::ExtensionRegistry* registry =
+       extensions::ExtensionRegistry::Get(context);
+diff --git a/chrome/browser/ui/views/toolbar/toolbar_view.cc b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+index f9bb38f923..b2951d4d07 100644
+--- a/chrome/browser/ui/views/toolbar/toolbar_view.cc
++++ b/chrome/browser/ui/views/toolbar/toolbar_view.cc
+@@ -191,6 +196,16 @@ namespace {
+ 
+ // Gets the display mode for a given browser.
+ ToolbarView::DisplayMode GetDisplayMode(BrowserWindowInterface* browser) {
++#if BUILDFLAG(ENABLE_CEF)
++  // Keep real extension action models even when TAIGA hides Chrome's chrome.
++  // Location-only mode does not construct the extensions container at all.
++  if (browser->cef_delegate() &&
++      (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
++       browser->GetType() == BrowserWindowInterface::TYPE_POPUP) &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-browser-control")) {
++    return ToolbarView::DisplayMode::kNormal;
++  }
++#endif
+   // Checked in this order because even tabbed PWAs use the CUSTOM_TAB
+   // display mode.
+   if (web_app::AppBrowserController::IsWebApp(browser)) {
+diff --git a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+--- a/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_native_widget_mac.mm
+@@ -5,6 +5,8 @@
+ #import "chrome/browser/ui/views/frame/browser_native_widget_mac.h"
+ 
+ #include <array>
++
++#include "base/command_line.h"
+ 
+ #import "base/apple/foundation_util.h"
+ #include "base/functional/bind.h"
+@@ -81,6 +83,19 @@
+ 
+ namespace {
+ 
++bool UsesTaigaNativeChrome(BrowserWindowInterface* browser) {
++#if BUILDFLAG(ENABLE_CEF)
++  return browser && browser->cef_delegate() &&
++         (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
++          browser->GetType() == BrowserWindowInterface::TYPE_POPUP) &&
++         base::CommandLine::ForCurrentProcess()->HasSwitch(
++             "taiga-native-browser-chrome");
++#else
++  return false;
++#endif
++}
++
++
+ AppShimHost* GetHostForBrowser(BrowserView* browser_view) {
+   auto* const shim_manager = apps::AppShimManager::Get();
+   if (!browser_view || !shim_manager) {
+@@ -270,6 +285,11 @@
+ void BrowserNativeWidgetMac::GetWindowFrameTitlebarHeight(
+     bool* override_titlebar_height,
+     float* titlebar_height) {
++  if (browser_view_ && UsesTaigaNativeChrome(browser_view_->browser())) {
++    *override_titlebar_height = true;
++    *titlebar_height = 0;
++    return;
++  }
+   if (browser_view_ && browser_view_->browser_widget() &&
+       browser_view_->browser_widget()->GetFrameView()) {
+     *override_titlebar_height = true;
+@@ -747,6 +767,12 @@
+                        NSWindowStyleMaskMiniaturizable |
+                        NSWindowStyleMaskResizable;
+   CHECK(browser_view_);
++  if (UsesTaigaNativeChrome(browser_view_->browser())) {
++    params->window_class = remote_cocoa::mojom::WindowClass::kDefault;
++    params->style_mask = NSWindowStyleMaskBorderless;
++    params->window_title_hidden = true;
++    return;
++  }
+   if (browser_view_->GetIsPictureInPictureType()) {
+     // Picture in Picture windows, even if they are part of a web app, draw
+     // their own title bar and decorations.  Note that `GetIsWebAppType()` might
+diff --git a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+--- a/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
++++ b/chrome/browser/ui/views/frame/browser_frame_view_mac.mm
+@@ -69,6 +69,19 @@
+ 
+ namespace {
+ 
++bool UsesTaigaNativeChrome(BrowserWindowInterface* browser) {
++#if BUILDFLAG(ENABLE_CEF)
++  return browser && browser->cef_delegate() &&
++         (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
++          browser->GetType() == BrowserWindowInterface::TYPE_POPUP) &&
++         base::CommandLine::ForCurrentProcess()->HasSwitch(
++             "taiga-native-browser-chrome");
++#else
++  return false;
++#endif
++}
++
++
+ FullscreenToolbarStyle GetUserPreferredToolbarStyle(bool always_show) {
+   // In Kiosk mode, we don't show top Chrome UI.
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(switches::kKioskMode)) {
+@@ -458,6 +471,9 @@
+ BrowserFrameViewMac::BoundsAndMargins
+ BrowserFrameViewMac::GetCaptionButtonBounds() const {
+   BoundsAndMargins result;
++  if (UsesTaigaNativeChrome(GetBrowserView()->browser())) {
++    return result;
++  }
+ 
+   // In popups, the titlebar is system-drawn and the caption buttons aren't part
+   // of the client area.
+diff --git a/chrome/browser/ui/views/extensions/extension_popup.cc b/chrome/browser/ui/views/extensions/extension_popup.cc
+--- a/chrome/browser/ui/views/extensions/extension_popup.cc
++++ b/chrome/browser/ui/views/extensions/extension_popup.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/ui/views/extensions/extension_popup.h"
+ 
++#include "base/command_line.h"
+ #include "base/check.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/raw_ptr.h"
+@@ -19,6 +20,8 @@
+ #include "content/public/browser/web_contents.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/mojom/dialog_button.mojom.h"
++#include "ui/display/display.h"
++#include "ui/display/screen.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
+ #include "ui/views/border.h"
+@@ -179,6 +182,32 @@
+ }
+ 
+ gfx::Size ExtensionPopup::GetMaxBounds() {
++#if BUILDFLAG(ENABLE_CEF)
++  if (browser_ && browser_->cef_delegate() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome")) {
++    const auto anchor = GetAnchorRect();
++    const auto screen = display::Screen::Get()
++                            ->GetDisplayNearestPoint(anchor.CenterPoint())
++                            .work_area();
++    auto available = BubbleDialogDelegate::GetAvailableSpaceToPlaceBubble(
++        arrow(), anchor, screen);
++    if (adjust_if_offscreen()) {
++      for (const auto candidate : {views::BubbleBorder::TOP_LEFT,
++                                   views::BubbleBorder::TOP_RIGHT,
++                                   views::BubbleBorder::BOTTOM_LEFT,
++                                   views::BubbleBorder::BOTTOM_RIGHT}) {
++        available.SetToMax(
++            BubbleDialogDelegate::GetAvailableSpaceToPlaceBubble(
++                candidate, anchor, screen));
++      }
++    }
++    auto maximum = kMaxSize;
++    maximum.SetToMin(available);
++    maximum.SetToMax(kMinSize);
++    return maximum;
++  }
++#endif
+ #if BUILDFLAG(IS_OZONE)
+   // Some platforms like wayland don't allow clients to know the global
+   // coordinates of the window. This means in those platforms we have no way to
+@@ -267,6 +296,15 @@
+       shown_callback_(std::move(callback)),
+       deferred_close_weak_ptr_factory_(this) {
+   g_last_popup_for_testing = this;
++#if BUILDFLAG(ENABLE_CEF)
++  if (browser_->cef_delegate() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome")) {
++    // TAIGA's SwiftUI toolbar is outside the Views tree. The Chrome action
++    // container exists for permissions/lifetime, but has no visible anchor.
++    SetAnchorView(BrowserView::GetBrowserViewForBrowser(browser_));
++  }
++#endif
+   SetButtons(static_cast<int>(ui::mojom::DialogButton::kNone));
+   set_use_round_corners(false);
+ 
+@@ -321,6 +359,18 @@
+     // Wait to show the popup until the contained host finishes loading.
+     Observe(host_->host_contents());
+   }
++}
++
++gfx::Rect ExtensionPopup::GetAnchorRect() const {
++  const auto bounds = BubbleDialogDelegateView::GetAnchorRect();
++#if BUILDFLAG(ENABLE_CEF)
++  if (browser_ && browser_->cef_delegate() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome")) {
++    return gfx::Rect(bounds.right() - 16, bounds.y(), 1, 1);
++  }
++#endif
++  return bounds;
+ }
+ 
+ void ExtensionPopup::ShowBubble() {
+diff --git a/chrome/browser/ui/views/extensions/extension_popup.h b/chrome/browser/ui/views/extensions/extension_popup.h
+--- a/chrome/browser/ui/views/extensions/extension_popup.h
++++ b/chrome/browser/ui/views/extensions/extension_popup.h
+@@ -74,6 +74,7 @@
+   extensions::ExtensionViewHost* host() const { return host_.get(); }
+ 
+   // views::BubbleDialogDelegateView:
++  gfx::Rect GetAnchorRect() const override;
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+   void AddedToWidget() override;

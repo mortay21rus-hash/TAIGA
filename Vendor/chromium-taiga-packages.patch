@@ -1,0 +1,384 @@
+--- a/chrome/browser/devtools/BUILD.gn
++++ b/chrome/browser/devtools/BUILD.gn
+@@ -442,6 +442,8 @@
+       "//components/constrained_window",
+       "//components/content_settings/core/common",
+       "//components/custom_handlers",
++      "//components/crx_file",
++      "//extensions/browser:crx_installer",
+       "//components/history/core/browser",
+       "//components/media_router/browser",
+       "//components/media_router/common/mojom:media_router",
+--- a/chrome/browser/devtools/inspector_protocol_config.json
++++ b/chrome/browser/devtools/inspector_protocol_config.json
+@@ -39,8 +39,8 @@
+             },
+             {
+                 "domain": "Extensions",
+-                "include": [ "triggerAction", "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "getExtensions", "importHistory" ],
+-                "async": [ "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "importHistory" ]
++                "include": [ "triggerAction", "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "getExtensions", "importHistory", "installPackage" ],
++                "async": [ "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "importHistory", "installPackage" ]
+             },
+             {
+                 "domain": "Security",
+--- a/chrome/browser/devtools/protocol/extensions_handler.cc
++++ b/chrome/browser/devtools/protocol/extensions_handler.cc
+@@ -4,12 +4,15 @@
+ 
+ #include "chrome/browser/devtools/protocol/extensions_handler.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <limits>
+ #include <string>
+ 
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/task/thread_pool.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -24,6 +27,12 @@
+ #include "chrome/browser/devtools/protocol/extensions.h"
+ #include "chrome/browser/devtools/protocol/protocol.h"
+ #include "chrome/browser/extensions/browser_window_util.h"
++#include "chrome/browser/extensions/extension_install_prompt.h"
++#include "components/crx_file/crx_verifier.h"
++#include "content/public/browser/visibility.h"
++#include "extensions/browser/crx_installer.h"
++#include "extensions/browser/crx_file_info.h"
++#include "extensions/browser/install_prompt_data.h"
+ #include "chrome/browser/extensions/extension_util.h"
+ #include "chrome/browser/ui/extensions/extension_action_view_model.h"
+ #include "chrome/browser/ui/extensions/extensions_container.h"
+@@ -234,6 +243,114 @@
+ }
+ 
+ ExtensionsHandler::~ExtensionsHandler() = default;
++
++void ExtensionsHandler::InstallPackage(
++    const protocol::String& path,
++    const protocol::String& id,
++    const protocol::String& sha256,
++    std::unique_ptr<InstallPackageCallback> callback) {
++  if (!allow_loading_extensions_ ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-browser-control")) {
++    callback->sendFailure(protocol::Response::ServerError("Method not available."));
++    return;
++  }
++  if (!base::CommandLine::ForCurrentProcess()->HasSwitch("enable-crx-hash-check")) {
++    callback->sendFailure(protocol::Response::ServerError("Package hash checking is not enabled."));
++    return;
++  }
++  if (!base::FilePath::FromUTF8Unsafe(path).IsAbsolute() ||
++      id.size() != 32 ||
++      !std::ranges::all_of(id, [](char c) { return c >= 'a' && c <= 'p'; }) ||
++      sha256.size() != 64 || !std::ranges::all_of(sha256, [](char c) {
++        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
++      })) {
++    callback->sendFailure(protocol::Response::InvalidParams("Absolute path, expected extension ID and SHA256 required."));
++    return;
++  }
++  auto host = content::DevToolsAgentHost::GetForId(target_id_);
++  auto* context = host ? host->GetBrowserContext() : nullptr;
++  auto* contents = host ? host->GetWebContents() : nullptr;
++  if (!context || context->IsOffTheRecord() || !contents ||
++      contents->GetBrowserContext() != context ||
++      contents->GetVisibility() != content::Visibility::VISIBLE ||
++      !contents->GetTopLevelNativeWindow()) {
++    callback->sendFailure(protocol::Response::ServerError("Visible ordinary target required for installation permissions."));
++    return;
++  }
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce([](base::FilePath file) {
++        base::File::Info info;
++        return base::GetFileInfo(file, &info) && !info.is_directory &&
++               info.size >= 12 && info.size <= 64 * 1024 * 1024;
++      }, base::FilePath::FromUTF8Unsafe(path)),
++      base::BindOnce(&ExtensionsHandler::InstallPackageAfterFileCheck,
++          weak_factory_.GetWeakPtr(), path, id, sha256, std::move(callback)));
++}
++
++void ExtensionsHandler::InstallPackageAfterFileCheck(
++    const protocol::String& path, const protocol::String& id,
++    const protocol::String& sha256,
++    std::unique_ptr<InstallPackageCallback> callback, bool valid_file) {
++  if (!valid_file) {
++    callback->sendFailure(protocol::Response::ServerError("Package is unreadable or exceeds 64 MiB."));
++    return;
++  }
++  auto host = content::DevToolsAgentHost::GetForId(target_id_);
++  auto* context = host ? host->GetBrowserContext() : nullptr;
++  auto* contents = host ? host->GetWebContents() : nullptr;
++  if (!context || context->IsOffTheRecord() || !contents ||
++      contents->GetBrowserContext() != context ||
++      contents->GetVisibility() != content::Visibility::VISIBLE ||
++      !contents->GetTopLevelNativeWindow()) {
++    callback->sendFailure(protocol::Response::ServerError("Installation target is no longer visible."));
++    return;
++  }
++  auto prompt = std::make_unique<ExtensionInstallPrompt>(
++      contents, std::make_unique<extensions::InstallPromptData>(
++                    extensions::InstallPromptData::UNSET_PROMPT_TYPE));
++  // TAIGA displays the receipt. The separate success UI can create a
++  // browser window and a new tab in a profile with only the approval page.
++  prompt->SetSkipPostInstallUI(true);
++  auto installer = extensions::CrxInstaller::Create(context, std::move(prompt));
++  installer->set_expected_id(id);
++  installer->set_expected_hash(sha256);
++  installer->set_is_gallery_install(true);
++  installer->set_delete_source(false);
++  installer->set_do_not_sync(true);
++  // Keep ordinary permission confirmation, Safe Browsing, production publisher
++  // proof and sandboxed unpacking. No silent or off-store allowance is enabled.
++  installer->AddInstallerCallback(base::BindOnce(
++      &ExtensionsHandler::OnPackageInstalled, weak_factory_.GetWeakPtr(), id,
++      std::move(callback)));
++  extensions::CRXFileInfo file(base::FilePath::FromUTF8Unsafe(path),
++      crx_file::VerifierFormat::CRX3_WITH_PUBLISHER_PROOF);
++  file.extension_id = id;
++  file.expected_hash = sha256;
++  installer->InstallCrxFile(file);
++}
++
++void ExtensionsHandler::OnPackageInstalled(
++    const protocol::String& id,
++    std::unique_ptr<InstallPackageCallback> callback,
++    const std::optional<extensions::CrxInstallError>& error) {
++  if (error) {
++    callback->sendFailure(protocol::Response::ServerError(
++        base::UTF16ToUTF8(error->message())));
++    return;
++  }
++  auto host = content::DevToolsAgentHost::GetForId(target_id_);
++  auto* context = host ? host->GetBrowserContext() : nullptr;
++  auto* registry = context ? extensions::ExtensionRegistry::Get(context) : nullptr;
++  const auto* extension = registry ? registry->GetInstalledExtension(id) : nullptr;
++  if (!extension || extension->manifest_version() != 3 ||
++      extensions::Manifest::IsUnpackedLocation(extension->location()) ||
++      extensions::Manifest::IsComponentLocation(extension->location())) {
++    callback->sendFailure(protocol::Response::ServerError("Installed package receipt unavailable."));
++    return;
++  }
++  callback->sendSuccess(extension->id(), extension->VersionString());
++}
+ 
+ void ExtensionsHandler::ImportHistory(
+     std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportPage>> pages,
+@@ -381,7 +498,11 @@
+       registry->GenerateInstalledExtensionsSet();
+ 
+   for (const auto& extension : all_extensions) {
+-    if (extensions::Manifest::IsUnpackedLocation(extension->location())) {
++    const bool unpacked = extensions::Manifest::IsUnpackedLocation(extension->location());
++    const bool taiga_package = base::CommandLine::ForCurrentProcess()->HasSwitch(
++        "taiga-browser-control") &&
++        !extensions::Manifest::IsComponentLocation(extension->location());
++    if (unpacked || taiga_package) {
+       bool is_enabled =
+           registry->enabled_extensions().Contains(extension->id());
+       result->emplace_back(protocol::Extensions::ExtensionInfo::Create()
+@@ -390,6 +511,7 @@
+                                .SetVersion(extension->VersionString())
+                                .SetEnabled(is_enabled)
+                                .SetPath(extension->path().AsUTF8Unsafe())
++                               .SetUnpacked(unpacked)
+                                .Build());
+     }
+   }
+--- a/chrome/browser/devtools/protocol/extensions_handler.h
++++ b/chrome/browser/devtools/protocol/extensions_handler.h
+@@ -8,6 +8,7 @@
+ #include "chrome/browser/devtools/protocol/extensions.h"
+ #include "chrome/browser/devtools/protocol/protocol.h"
+ #include "extensions/browser/api/storage/storage_frontend.h"
++#include "extensions/browser/install/crx_install_error.h"
+ #include "extensions/common/extension.h"
+ 
+ // Implements the Extensions domain for Chrome DevTools Protocol.
+@@ -23,6 +24,15 @@
+   ~ExtensionsHandler() override;
+ 
+  private:
++  void InstallPackage(const protocol::String& path, const protocol::String& id,
++                      const protocol::String& sha256,
++                      std::unique_ptr<InstallPackageCallback> callback) override;
++  void InstallPackageAfterFileCheck(const protocol::String& path,
++      const protocol::String& id, const protocol::String& sha256,
++      std::unique_ptr<InstallPackageCallback> callback, bool valid_file);
++  void OnPackageInstalled(const protocol::String& id,
++                          std::unique_ptr<InstallPackageCallback> callback,
++                          const std::optional<extensions::CrxInstallError>& error);
+   void ImportHistory(
+       std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportPage>> pages,
+       std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportVisit>> visits,
+--- a/chrome/browser/headless/test/headless_mode_protocol_browsertest.cc
++++ b/chrome/browser/headless/test/headless_mode_protocol_browsertest.cc
+@@ -547,4 +547,16 @@
+ 
+ HEADLESS_MODE_PROTOCOL_TEST(TaigaHistoryImport, "extensions/taiga-history-import.js")
+ 
++HEADLESS_MODE_PROTOCOL_TEST(TaigaPackageInstallGuards,
++                           "extensions/taiga-package-install.js")
++class TaigaPackageNoHashTest : public HeadlessModeProtocolBrowserTest {
++ protected:
++  void SetUpCommandLine(base::CommandLine* command_line) override {
++    HeadlessModeProtocolBrowserTest::SetUpCommandLine(command_line);
++    command_line->RemoveSwitch("enable-crx-hash-check");
++  }
++};
++HEADLESS_MODE_PROTOCOL_TEST_F(TaigaPackageNoHashTest, TaigaPackageRequiresHash,
++                            "extensions/taiga-package-no-hash.js")
++
+ }  // namespace headless
+--- a/components/crx_file/BUILD.gn
++++ b/components/crx_file/BUILD.gn
+@@ -3,6 +3,7 @@
+ # found in the LICENSE file.
+ 
+ import("//third_party/protobuf/proto_library.gni")
++import("//testing/test.gni")
+ 
+ static_library("crx_file") {
+   sources = [
+@@ -88,3 +89,14 @@
+     ]
+   }
+ }
++
++
++executable("taiga_crx_verify") {
++  testonly = true
++  sources = [ "taiga_crx_verify_main.cc" ]
++  deps = [ ":crx_file", "//base" ]
++}
++
++test("taiga_crx_file_tests") {
++  deps = [ ":unit_tests", "//base/test:run_all_unittests" ]
++}
+--- a/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
+@@ -48,6 +48,8 @@
+       string path
+       # Extension enabled status.
+       boolean enabled
++      # TAIGA registry location; absent on legacy engines.
++      optional boolean unpacked
+ 
+   # Gets a list of all unpacked extensions.
+   command getExtensions
+@@ -128,3 +130,14 @@
+     returns
+       integer pages
+       integer visits
++
++  # TAIGA-only: verify and install a production Web Store CRX3 package.
++  # Requires a visible ordinary target and the normal permission confirmation.
++  command installPackage
++    parameters
++      string path
++      string id
++      string sha256
++    returns
++      string id
++      string version
+--- /dev/null
++++ b/components/crx_file/taiga_crx_verify_main.cc
+@@ -0,0 +1,29 @@
++// TAIGA developer acceptance tool. It only verifies bytes; it never installs
++// or executes extensions, opens native messaging, or accesses browser profiles.
++#include <cstdio>
++#include <string>
++#include <vector>
++
++#include "base/at_exit.h"
++#include "base/files/file_path.h"
++#include "base/strings/string_number_conversions.h"
++#include "components/crx_file/crx_verifier.h"
++#include "components/crx_file/id_util.h"
++
++int main(int argc, char** argv) {
++  base::AtExitManager at_exit;
++  if (argc != 4 || !crx_file::id_util::IdIsValid(argv[2])) {
++    return 64;
++  }
++  std::vector<uint8_t> hash;
++  if (!base::HexStringToBytes(argv[3], &hash) || hash.size() != 32) {
++    return 64;
++  }
++  std::string key, id;
++  const auto result = crx_file::Verify(
++      base::FilePath::FromUTF8Unsafe(argv[1]),
++      crx_file::VerifierFormat::CRX3_WITH_PUBLISHER_PROOF, {}, hash, &key, &id,
++      nullptr);
++  std::printf("result=%d id=%s\n", static_cast<int>(result), id.c_str());
++  return result == crx_file::VerifierResult::OK_FULL && id == argv[2] ? 0 : 1;
++}
+--- /dev/null
++++ b/chrome/browser/headless/test/data/protocol/extensions/taiga-package-install.js
+@@ -0,0 +1,33 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// META: --taiga-browser-control
++// META: --enable-crx-hash-check
++(async function(testRunner) {
++  const {session, dp} = await testRunner.startBlank(
++      'TAIGA package installation validates inputs and requires a visible ordinary target.');
++  const args = {path: '/nonexistent/taiga-test-package.crx',
++    id: 'pejdijmoenmkgeppbflobdenhhabjlaj', sha256: '0'.repeat(64)};
++  let result = await dp.Extensions.installPackage({...args, id: 'bad'});
++  testRunner.log(result.error?.code === -32602, 'Invalid ID rejected:');
++  result = await dp.Extensions.installPackage({...args, sha256: 'bad'});
++  testRunner.log(result.error?.code === -32602, 'Invalid hash rejected:');
++  result = await dp.Extensions.installPackage({...args, path: 'relative.crx'});
++  testRunner.log(result.error?.code === -32602, 'Relative path rejected:');
++  result = await dp.Extensions.installPackage(args);
++  testRunner.log(!!result.error, 'Missing package rejected:');
++  const bp = testRunner.browserP();
++  const {result: {targetId}} = await bp.Target.createTarget({url: 'about:blank', hidden: true});
++  const {result: {sessionId}} = await bp.Target.attachToTarget({targetId, flatten: true});
++  const hidden = session.createChild(sessionId);
++  result = await hidden.protocol.Extensions.installPackage(args);
++  testRunner.log(result.error?.message === 'Visible ordinary target required for installation permissions.', 'Hidden target rejected before file access:');
++  await bp.Target.closeTarget({targetId});
++  const {result: {browserContextId}} = await bp.Target.createBrowserContext();
++  const {result: privateTarget} = await bp.Target.createTarget({url: 'about:blank', browserContextId});
++  const {result: privateSession} = await bp.Target.attachToTarget({targetId: privateTarget.targetId, flatten: true});
++  result = await session.createChild(privateSession.sessionId).protocol.Extensions.installPackage(args);
++  testRunner.log(result.error?.message === 'Visible ordinary target required for installation permissions.', 'Private target rejected:');
++  await bp.Target.disposeBrowserContext({browserContextId});
++  testRunner.completeTest();
++});
+--- /dev/null
++++ b/chrome/browser/headless/test/data/protocol/extensions/taiga-package-install-expected.txt
+@@ -0,0 +1,7 @@
++TAIGA package installation validates inputs and requires a visible ordinary target.
++Invalid ID rejected: true
++Invalid hash rejected: true
++Relative path rejected: true
++Missing package rejected: true
++Hidden target rejected before file access: true
++Private target rejected: true
+--- /dev/null
++++ b/chrome/browser/headless/test/data/protocol/extensions/taiga-package-no-hash.js
+@@ -0,0 +1,11 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// META: --taiga-browser-control
++(async function(testRunner) {
++  const {dp} = await testRunner.startBlank('TAIGA refuses installation without strict package hash checking.');
++  const result = await dp.Extensions.installPackage({path: '/nonexistent/package.crx',
++    id: 'pejdijmoenmkgeppbflobdenhhabjlaj', sha256: '0'.repeat(64)});
++  testRunner.log(result.error?.message === 'Package hash checking is not enabled.', 'Hash enforcement required:');
++  testRunner.completeTest();
++});
+--- /dev/null
++++ b/chrome/browser/headless/test/data/protocol/extensions/taiga-package-no-hash-expected.txt
+@@ -0,0 +1,2 @@
++TAIGA refuses installation without strict package hash checking.
++Hash enforcement required: true

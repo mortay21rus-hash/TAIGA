@@ -1,0 +1,131 @@
+diff --git a/libcef/browser/devtools/devtools_controller.cc b/libcef/browser/devtools/devtools_controller.cc
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -79,6 +79,7 @@
+ struct MemoryFrameLease {
+   base::TimeTicks captured;
+   std::vector<content::WeakDocumentPtr> documents;
++  bool freeze_only = false;
+ };
+ using MemoryFrameLeases = std::map<std::string, MemoryFrameLease>;
+ MemoryFrameLeases& FrameLeases() {
+@@ -86,8 +87,15 @@
+   return *leases;
+ }
+ 
++bool DynamicFrameFreezeEnabled() {
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++      "taiga-dynamic-frame-freeze");
++}
++
+ bool CollectMemoryFrames(content::WebContents* contents,
+-                         std::vector<content::RenderFrameHost*>* frames) {
++                         std::vector<content::RenderFrameHost*>* frames,
++                         bool allow_dynamic = false,
++                         bool* has_dynamic = nullptr) {
+   auto* root = contents->GetPrimaryMainFrame();
+   if (!root) {
+     return false;
+@@ -100,15 +108,23 @@
+       complete = false;
+       return Action::kStop;
+     }
+-    // Script-created frames receive randomized unique names and Chromium
+-    // deliberately prunes their history entries. They cannot safely recover
+-    // state after discard. Inner WebContents also own a separate controller.
++    // Inner WebContents own a separate controller and remain unsupported.
+     auto* node = content::FrameTreeNode::GloballyFindByID(frame->GetFrameTreeNodeId());
+-    if (frame != root &&
+-        (!frame->GetParent() || !node ||
+-         node->unique_name().find("<!--dynamicFrame") != std::string::npos)) {
++    if (frame != root && (!frame->GetParent() || !node)) {
+       complete = false;
+       return Action::kStop;
++    }
++    // Dynamic frame entries are pruned from PageState. Retaining their live
++    // documents is safe only for freezing, never for destructive discard.
++    if (frame != root &&
++        node->unique_name().find("<!--dynamicFrame") != std::string::npos) {
++      if (!allow_dynamic) {
++        complete = false;
++        return Action::kStop;
++      }
++      if (has_dynamic) {
++        *has_dynamic = true;
++      }
+     }
+     frames->push_back(frame);
+     return Action::kContinue;
+@@ -128,7 +144,9 @@
+     return result;
+   }
+   std::vector<content::RenderFrameHost*> frames;
+-  if (!CollectMemoryFrames(contents, &frames)) {
++  bool has_dynamic = false;
++  if (!CollectMemoryFrames(contents, &frames, DynamicFrameFreezeEnabled(),
++                           &has_dynamic)) {
+     return result;
+   }
+   auto& leases = FrameLeases();
+@@ -146,7 +164,7 @@
+   }
+   const std::set<content::RenderFrameHost*> members(frames.begin(), frames.end());
+   base::ListValue rows;
+-  MemoryFrameLease lease{now, {}};
++  MemoryFrameLease lease{now, {}, has_dynamic};
+   for (auto* frame : frames) {
+     base::DictValue row;
+     row.Set("id", frame->GetDevToolsFrameToken().ToString());
+@@ -166,11 +184,13 @@
+   result.Set("proof", proof);
+   result.Set("rootFrame", frames.front()->GetDevToolsFrameToken().ToString());
+   result.Set("frames", std::move(rows));
++  result.Set("freezeOnly", has_dynamic);
+   return result;
+ }
+ 
+ bool ConsumeMemoryFrameLease(content::WebContents* contents,
+-                             const base::DictValue* params) {
++                             const base::DictValue* params,
++                             bool freezing) {
+   const auto* proof = params ? params->FindString("frameProof") : nullptr;
+   auto& leases = FrameLeases();
+   if (!proof) {
+@@ -182,7 +202,8 @@
+   }
+   auto lease = std::move(found->second);
+   leases.erase(found);
+-  if (base::TimeTicks::Now() - lease.captured > base::Seconds(5) ||
++  if ((lease.freeze_only && !freezing) ||
++      base::TimeTicks::Now() - lease.captured > base::Seconds(5) ||
+       lease.documents.empty() ||
+       lease.documents.front().AsRenderFrameHostIfValid() !=
+           contents->GetPrimaryMainFrame()) {
+@@ -196,7 +217,8 @@
+     }
+   }
+   std::vector<content::RenderFrameHost*> current;
+-  return CollectMemoryFrames(contents, &current) &&
++  return CollectMemoryFrames(contents, &current,
++                             freezing && DynamicFrameFreezeEnabled()) &&
+          current.size() == inspected.size() &&
+          std::ranges::all_of(current, [&](auto* frame) {
+            return inspected.contains(frame);
+@@ -213,7 +235,7 @@
+   }
+ 
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-memory-frames") &&
+-      !ConsumeMemoryFrameLease(contents, params)) {
++      !ConsumeMemoryFrameLease(contents, params, freezing)) {
+     return false;
+   }
+ 
+@@ -237,7 +259,7 @@
+   // Keep beforeunload conservative, including handlers added after preflight.
+   if (freezing) {
+     std::vector<content::RenderFrameHost*> frames;
+-    if (!CollectMemoryFrames(contents, &frames) ||
++    if (!CollectMemoryFrames(contents, &frames, DynamicFrameFreezeEnabled()) ||
+         std::ranges::any_of(frames, [](content::RenderFrameHost* frame) {
+           return frame->GetSuddenTerminationDisablerState(
+               blink::mojom::SuddenTerminationDisablerType::kBeforeUnloadHandler);

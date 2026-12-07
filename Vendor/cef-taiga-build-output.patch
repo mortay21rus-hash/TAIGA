@@ -1,0 +1,64 @@
+--- a/tools/make_distrib.py
++++ b/tools/make_distrib.py
+@@ -613,6 +613,11 @@
+       metavar='DIR',
+       help='output directory [required]')
+   parser.add_option(
++      '--release-build-dir',
++      dest='releasebuilddir',
++      default=None,
++      help='configured release directory for a minimal macOS arm64 distribution')
++  parser.add_option(
+       '--distrib-subdir',
+       dest='distribsubdir',
+       help='name of the subdirectory for the distribution',
+@@ -800,6 +805,28 @@
+   return 'standard'
+ 
+ 
++def get_build_directories(src_dir, platform, platform_arch, suffix, options):
++  """Select one configured release input before creating a distribution."""
++  out_dir = os.path.join(src_dir, 'out')
++  debug = os.path.join(out_dir, 'Debug' + suffix)
++  release = os.path.join(out_dir, 'Release' + suffix)
++  name = options.releasebuilddir
++  if name is None:
++    return debug, release
++  if (platform != 'mac' or platform_arch != 'arm64' or not options.minimal or
++      name not in ('Release_GN_arm64', 'Release_PGO_GN_arm64')):
++    raise ValueError('Explicit release output requires a minimal macOS arm64 distribution')
++  release = os.path.join(out_dir, name)
++  if (os.path.islink(out_dir) or os.path.islink(release) or
++      any(os.path.islink(os.path.join(release, file)) or
++          not os.path.isfile(os.path.join(release, file))
++          for file in ('build.ninja', 'args.gn'))):
++    raise ValueError('Use an ordinary configured release output')
++  # Minimal distributions have no Debug input. Even resource fallbacks must
++  # remain in this selected output instead of borrowing from another build.
++  return release, release
++
++
+ def get_output_name(cef_version, platform, platform_arch, mode, options):
+   output_dir_base = 'cef_binary_' + cef_version
+   if options.distribsubdir == '':
+@@ -896,6 +923,8 @@
+   archive_dirs = []
+ 
+   platform_arch, binary_arch, build_dir_suffix = get_architecture(options)
++  build_dir_debug, build_dir_release = get_build_directories(
++      src_dir, platform, platform_arch, build_dir_suffix, options)
+   mode = get_distribution_mode(options)
+   output_dir_base, output_dir_name = get_output_name(
+       cef_ver, platform, platform_arch, mode, options)
+@@ -916,11 +945,6 @@
+   # read the variables list from the manually edited cef_paths2.gypi file
+   cef_paths2 = eval_file(os.path.join(cef_dir, 'cef_paths2.gypi'))
+   cef_paths2 = cef_paths2['variables']
+-
+-  # Determine the build directory paths.
+-  out_dir = os.path.join(src_dir, 'out')
+-  build_dir_debug = os.path.join(out_dir, 'Debug' + build_dir_suffix)
+-  build_dir_release = os.path.join(out_dir, 'Release' + build_dir_suffix)
+ 
+   if not mode.endswith('symbols'):
+     # Transfer the about_credits.html file.

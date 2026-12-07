@@ -1,0 +1,61 @@
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -58,8 +58,9 @@
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_features.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/page_state/page_state.h"
++#include "third_party/blink/public/mojom/frame/sudden_termination_disabler_type.mojom.h"
+ #include "ui/compositor/compositor.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/gfx/codec/jpeg_codec.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -204,9 +205,10 @@
+ 
+ // Only a local, trusted embedder can call this. Keep the WebContents and
+ // navigation controller so the tab and all of its history remain intact.
+ bool CanSuspendInactivePage(content::WebContents* contents,
+-                         const base::DictValue* params) {
++                         const base::DictValue* params,
++                         bool freezing = false) {
+   if (!base::FeatureList::IsEnabled(features::kWebContentsDiscard)) {
+     return false;
+   }
+ 
+@@ -226,10 +228,23 @@
+       contents->IsCrashed() || contents->WasDiscarded() ||
+       contents->HasLiveOriginalOpenerChain() || contents->IsBeingCaptured() ||
+       contents->IsCurrentlyAudible() || contents->HasFileSystemAccessHandles() ||
+       DevToolsWindow::GetInstanceForInspectedWebContents(contents) ||
+-      contents->NeedToFireBeforeUnloadOrUnloadEvents()) {
+-    return false;
++      (!freezing && contents->NeedToFireBeforeUnloadOrUnloadEvents())) {
++    return false;
++  }
++
++  // Freezing retains the live document and dispatches no pagehide/unload.
++  // Keep beforeunload conservative, including handlers added after preflight.
++  if (freezing) {
++    std::vector<content::RenderFrameHost*> frames;
++    if (!CollectMemoryFrames(contents, &frames) ||
++        std::ranges::any_of(frames, [](content::RenderFrameHost* frame) {
++          return frame->GetSuddenTerminationDisablerState(
++              blink::mojom::SuddenTerminationDisablerType::kBeforeUnloadHandler);
++        })) {
++      return false;
++    }
+   }
+ 
+   using performance_manager::PageLiveStateDecorator;
+   const auto page =
+@@ -277,9 +292,9 @@
+ }
+ 
+ bool FreezeInactivePage(content::WebContents* contents,
+                         const base::DictValue* params) {
+-  if (!CanSuspendInactivePage(contents, params)) {
++  if (!CanSuspendInactivePage(contents, params, true)) {
+     return false;
+   }
+   contents->SetPageFrozen(true);
+   return true;

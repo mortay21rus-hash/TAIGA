@@ -1,0 +1,58 @@
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -43,6 +43,8 @@
+ #include "content/public/browser/web_contents.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/page_state/page_state.h"
++#include "ui/compositor/compositor.h"
++#include "ui/compositor/layer.h"
+ #include "ui/gfx/codec/jpeg_codec.h"
+ #include "ui/gfx/geometry/size.h"
+
+@@ -365,14 +367,15 @@
+     SendBackdropResult(message_id, {});
+     return;
+   }
+-  const gfx::Size pixels = gfx::ScaleToCeiledSize(
+-      view->GetViewBounds().size(), view->GetDeviceScaleFactor());
+-  const viz::SurfaceId surface_id = view->GetCurrentSurfaceId();
+-  auto* manager = content::GetHostFrameSinkManager();
+-  if (pixels.IsEmpty() || !surface_id.is_valid() || !manager) {
++  auto* compositor = view->GetCompositor();
++  auto* root = compositor ? compositor->root_layer() : nullptr;
++  const gfx::Size size = view->GetViewBounds().size();
++  if (!root || size.IsEmpty() || root->bounds().size() != size) {
+     SendBackdropResult(message_id, {});
+     return;
+   }
++  const gfx::Size pixels =
++      gfx::ScaleToCeiledSize(size, compositor->device_scale_factor());
+   const float scale = std::min(
+       1.0f, static_cast<float>(kBackdropMaxPixels) /
+                 std::max(pixels.width(), pixels.height()));
+@@ -381,8 +384,6 @@
+     SendBackdropResult(message_id, {});
+     return;
+   }
+-  // Target the existing surface directly. A non-exact copy can wait for the
+-  // next frame submission even while the visible page is being scrolled.
+   auto request = std::make_unique<viz::CopyOutputRequest>(
+       viz::CopyOutputRequest::ResultFormat::RGBA,
+       viz::CopyOutputRequest::ResultDestination::kSystemMemory,
+@@ -390,13 +391,11 @@
+                      message_id));
+   request->set_result_task_runner(
+       base::SingleThreadTaskRunner::GetCurrentDefault());
+-  request->set_area(gfx::Rect(pixels));
++  request->set_area(gfx::Rect(size));
+   request->set_result_selection(gfx::Rect(output_size));
+-  request->SetScaleRatio(gfx::Vector2d(pixels.width(), pixels.height()),
++  request->SetScaleRatio(gfx::Vector2d(size.width(), size.height()),
+                          gfx::Vector2d(output_size.width(), output_size.height()));
+-  manager->RequestCopyOfOutput(surface_id, std::move(request),
+-                               /*capture_exact_surface_id=*/true,
+-                               base::Milliseconds(250));
++  root->RequestCopyOfOutput(std::move(request));
+ }
+
+ void CefDevToolsController::OnBackdropCaptured(

@@ -1,0 +1,51 @@
+import Foundation
+@main struct CoreTests {
+ static func main() throws {
+  func check(_ condition: Bool, _ name: String) { if !condition { fatalError(name) }; print("PASS \(name)") }
+  check(TabGeometry.rows(width: 900, count: 15) == 3, "15 tabs wrap to 3 rows at 900 points")
+  check(TabGeometry.rows(width: 1400, count: 15) == 2, "15 tabs wrap to 2 rows on wide window")
+  check(TabGeometry.rows(width: 90, count: 3) == 3, "narrow windows never divide by zero")
+  check(BrowserAddress.resolve("пример.рф").scheme == "https", "unicode host is a URL")
+  check(BrowserAddress.resolve("погода завтра").host == "yandex.ru", "words become Yandex search")
+  check(BrowserAddress.resolve("localhost:8080").scheme == "http", "localhost uses HTTP")
+  check(BrowserAddress.resolve("taiga://history/?q=example").absoluteString == "chrome://history/?q=example" && BrowserAddress.internalDisplayURL("chrome://settings/content/camera") == "taiga://settings/content/camera", "TAIGA internal routes preserve paths and queries")
+  check(BrowserAddress.internalDisplayURL("chrome://history@foreign.test/") == nil && BrowserAddress.internalDisplayURL("https://history/") == nil, "internal appearance aliases cannot capture external origins")
+  let query = "a&b=с + #?"
+  let search = BrowserAddress.searchURL(template: "https://search.example/?q={searchTerms}&encoding={inputEncoding}&optional={unknown?}", query: query)!
+  check(URLComponents(url: search, resolvingAgainstBaseURL: false)?.queryItems?.first?.value == query && search.query?.contains("encoding=UTF-8") == true, "search templates preserve query punctuation and unicode without injecting parameters")
+  check(BrowserAddress.searchURL(template: "javascript:{searchTerms}", query: "x") == nil && BrowserAddress.resolve("погода завтра", searchEngine: "duckduckgo").host == "duckduckgo.com", "search providers only resolve to HTTP sites")
+  check(BrowserAddress.canonicalTabURL("chrome://newtab/") == "taiga://newtab", "an imported Chrome new-tab bookmark opens the native TAIGA home")
+  check(BrowserAddress.canonicalTabURL("CHROME://NEWTAB/") == "taiga://newtab", "internal new-tab aliases are case insensitive")
+  check(BrowserAddress.canonicalTabURL("https://newtab/") == "https://newtab/" && BrowserAddress.canonicalTabURL("chrome://extensions/") == "chrome://extensions/" && BrowserAddress.canonicalTabURL("chrome://newtab/custom") == "chrome://newtab/custom", "native home mapping cannot swallow regular sites or other internal pages")
+  let managerDetails = "/?id=abcdefghijklmnopabcdefghijklmnop"
+  check(BrowserAddress.resolve("taiga://extensions" + managerDetails).absoluteString == "chrome://extensions" + managerDetails, "TAIGA manager details resolve to the privileged internal page")
+  check(BrowserAddress.extensionManagerDisplayURL("chrome://extensions/shortcuts") == "taiga://extensions/shortcuts", "manager shortcut routes keep their visible path")
+  check(BrowserAddress.canonicalTabURL("taiga://extensions/shortcuts") == "chrome://extensions/shortcuts", "new or restored manager tabs use the engine URL")
+  check(BrowserAddress.extensionManagerDisplayURL("https://extensions/") == nil && BrowserAddress.resolve("taiga://extensions@other/").host == "yandex.ru", "manager aliases cannot remap other origins")
+  check(CompactChrome.height(width: 1360, itemWidths: [154, 28]) == 80, "single tab chrome matches Yandex 80pt")
+  check(CompactChrome.height(width: 1360, itemWidths: Array(repeating: 154, count: 15) + [28]) == 112, "extra tab row adds only 32pt")
+  check(CompactChrome.height(width: 900, itemWidths: Array(repeating: 154, count: 100) + [28]) == 112, "many wrapped tabs cap chrome at two visible rows")
+  let placements = CompactChrome.placements(width: 900, itemWidths: [34, 34] + Array(repeating: 154, count: 15) + [28])
+  check(placements.allSatisfy { $0.x >= 8 && $0.x + $0.width <= 892 }, "mixed pinned and normal tabs never overflow")
+  let overflowing = CompactChrome.placements(width: 1360, itemWidths: Array(repeating: 154, count: 20) + [28])
+  check(overflowing.count == 21 && (overflowing.last?.y ?? 0) > 36 && overflowing.allSatisfy { $0.x >= 92 && $0.x + $0.width <= 1352 }, "a third content row stays scrollable and clear of the native window controls")
+  let twoRows = CompactChrome.placements(width: 1360, itemWidths: Array(repeating: 154, count: 15) + [28])
+  check(twoRows.contains { $0.y == 36 && $0.x == 8 }, "non-scrolling rows retain the full compact width")
+  let tab = SavedTab(id: "test", url: "https://example.com", title: "Example", pinned: true)
+  let session = SavedSession(tabs: [tab], selected: "test")
+  let decoded = try JSONDecoder().decode(SavedSession.self, from: JSONEncoder().encode(session))
+  let withIcon = SavedTab(id: "icon", url: "https://example.test", title: "Icon", pinned: true, favicon: Data([1, 2, 3]))
+  check(try JSONDecoder().decode(SavedTab.self, from: JSONEncoder().encode(withIcon)).favicon == Data([1, 2, 3]), "restored tabs keep their cached favicon without making a startup request")
+  let oldTab = try JSONDecoder().decode(SavedTab.self, from: Data("{\"id\":\"old\",\"url\":\"https://example.test\",\"title\":\"Old\",\"pinned\":false}".utf8))
+  check(oldTab.favicon == nil, "existing sessions remain readable without a favicon field")
+  check(decoded == session, "session roundtrip retains selected tab and pins")
+  let group = BrowserTabGroup(title: "Работа", color: "green")
+  let grouped = SavedSession(tabs: [SavedTab(id: "grouped", url: "https://example.test", title: "Article", pinned: false, groupID: group.id, muted: true)], selected: "grouped", groups: [group], activeGroup: group.id)
+  check(try JSONDecoder().decode(SavedSession.self, from: JSONEncoder().encode(grouped)) == grouped, "groups, active workspace and muted tabs survive a session roundtrip")
+  let legacySession = try JSONDecoder().decode(SavedSession.self, from: Data("{\"tabs\":[{\"id\":\"old\",\"url\":\"https://example.test\",\"title\":\"Old\",\"pinned\":false}],\"selected\":\"old\"}".utf8))
+  check(legacySession.groups == nil && legacySession.activeGroup == nil && legacySession.tabs[0].groupID == nil && legacySession.tabs[0].muted == nil, "existing sessions remain readable without groups and sound settings")
+  check(!SleepPolicy.canSleep(active: false, pinned: false, audible: false, loading: false, protected: true), "unsaved input prevents unloading")
+  check(!SleepPolicy.canSleep(active: false, pinned: false, audible: true, loading: false, protected: false), "audible tabs stay awake")
+  check(SleepPolicy.canSleep(active: false, pinned: false, audible: false, loading: false, protected: false), "idle plain page is eligible")
+ }
+}

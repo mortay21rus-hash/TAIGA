@@ -1,0 +1,111 @@
+diff --git a/chrome/browser/devtools/protocol/extensions_handler.cc b/chrome/browser/devtools/protocol/extensions_handler.cc
+index 3da4ecf..a97be97 100644
+--- a/chrome/browser/devtools/protocol/extensions_handler.cc
++++ b/chrome/browser/devtools/protocol/extensions_handler.cc
+@@ -32,6 +32,8 @@
+ #include "content/public/browser/visibility.h"
+ #include "extensions/browser/crx_installer.h"
+ #include "extensions/browser/crx_file_info.h"
++#include "extensions/browser/delayed_install_manager.h"
++#include "extensions/browser/extension_registry.h"
+ #include "extensions/browser/install_prompt_data.h"
+ #include "chrome/browser/extensions/extension_util.h"
+ #include "chrome/browser/ui/extensions/extension_action_view_model.h"
+@@ -317,8 +319,15 @@ void ExtensionsHandler::InstallPackageAfterFileCheck(
+   installer->set_do_not_sync(true);
+   // Keep ordinary permission confirmation, Safe Browsing, production publisher
+   // proof and sandboxed unpacking. No silent or off-store allowance is enabled.
++  auto* registry = extensions::ExtensionRegistry::Get(context);
++  auto* delayed = extensions::DelayedInstallManager::Get(context);
++  scoped_refptr<const extensions::Extension> previously_installed(
++      registry ? registry->GetInstalledExtension(id) : nullptr);
++  scoped_refptr<const extensions::Extension> previously_pending(
++      delayed ? delayed->GetPendingExtensionUpdate(id) : nullptr);
+   installer->AddInstallerCallback(base::BindOnce(
+       &ExtensionsHandler::OnPackageInstalled, weak_factory_.GetWeakPtr(), id,
++      std::move(previously_installed), std::move(previously_pending),
+       std::move(callback)));
+   extensions::CRXFileInfo file(base::FilePath::FromUTF8Unsafe(path),
+       crx_file::VerifierFormat::CRX3_WITH_PUBLISHER_PROOF);
+@@ -329,6 +338,8 @@ void ExtensionsHandler::InstallPackageAfterFileCheck(
+ 
+ void ExtensionsHandler::OnPackageInstalled(
+     const protocol::String& id,
++    scoped_refptr<const extensions::Extension> previously_installed,
++    scoped_refptr<const extensions::Extension> previously_pending,
+     std::unique_ptr<InstallPackageCallback> callback,
+     const std::optional<extensions::CrxInstallError>& error) {
+   if (error) {
+@@ -339,14 +350,28 @@ void ExtensionsHandler::OnPackageInstalled(
+   auto host = content::DevToolsAgentHost::GetForId(target_id_);
+   auto* context = host ? host->GetBrowserContext() : nullptr;
+   auto* registry = context ? extensions::ExtensionRegistry::Get(context) : nullptr;
+-  const auto* extension = registry ? registry->GetInstalledExtension(id) : nullptr;
+-  if (!extension || extension->manifest_version() != 3 ||
+-      extensions::Manifest::IsUnpackedLocation(extension->location()) ||
+-      extensions::Manifest::IsComponentLocation(extension->location())) {
+-    callback->sendFailure(protocol::Response::ServerError("Installed package receipt unavailable."));
++  auto* delayed = context ? extensions::DelayedInstallManager::Get(context) : nullptr;
++  auto new_store_version = [](const extensions::Extension* candidate,
++                              const extensions::Extension* previous) {
++    return candidate && candidate != previous &&
++           candidate->manifest_version() == 3 &&
++           !extensions::Manifest::IsUnpackedLocation(candidate->location()) &&
++           !extensions::Manifest::IsComponentLocation(candidate->location());
++  };
++  const auto* installed = registry ? registry->GetInstalledExtension(id) : nullptr;
++  if (new_store_version(installed, previously_installed.get())) {
++    callback->sendSuccess(installed->id(), installed->VersionString(), false);
+     return;
+   }
+-  callback->sendSuccess(extension->id(), extension->VersionString());
++  // Successful unpack and permission confirmation can stage an update while
++  // the old worker is active. Preserve the native idle gate and report it.
++  const auto* pending = delayed ? delayed->GetPendingExtensionUpdate(id) : nullptr;
++  if (new_store_version(pending, previously_pending.get())) {
++    callback->sendSuccess(pending->id(), pending->VersionString(), true);
++    return;
++  }
++  callback->sendFailure(protocol::Response::ServerError(
++      "Installed package receipt unavailable."));
+ }
+ 
+ void ExtensionsHandler::ImportHistory(
+diff --git a/chrome/browser/devtools/protocol/extensions_handler.h b/chrome/browser/devtools/protocol/extensions_handler.h
+index 488c45b..fd4dfdf 100644
+--- a/chrome/browser/devtools/protocol/extensions_handler.h
++++ b/chrome/browser/devtools/protocol/extensions_handler.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_DEVTOOLS_PROTOCOL_EXTENSIONS_HANDLER_H_
+ #define CHROME_BROWSER_DEVTOOLS_PROTOCOL_EXTENSIONS_HANDLER_H_
+ 
++#include "base/memory/scoped_refptr.h"
+ #include "chrome/browser/devtools/protocol/extensions.h"
+ #include "chrome/browser/devtools/protocol/protocol.h"
+ #include "extensions/browser/api/storage/storage_frontend.h"
+@@ -30,9 +31,12 @@ class ExtensionsHandler : public protocol::Extensions::Backend {
+   void InstallPackageAfterFileCheck(const protocol::String& path,
+       const protocol::String& id, const protocol::String& sha256,
+       std::unique_ptr<InstallPackageCallback> callback, bool valid_file);
+-  void OnPackageInstalled(const protocol::String& id,
+-                          std::unique_ptr<InstallPackageCallback> callback,
+-                          const std::optional<extensions::CrxInstallError>& error);
++  void OnPackageInstalled(
++      const protocol::String& id,
++      scoped_refptr<const extensions::Extension> previously_installed,
++      scoped_refptr<const extensions::Extension> previously_pending,
++      std::unique_ptr<InstallPackageCallback> callback,
++      const std::optional<extensions::CrxInstallError>& error);
+   void ImportHistory(
+       std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportPage>> pages,
+       std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportVisit>> visits,
+diff --git a/third_party/blink/public/devtools_protocol/domains/Extensions.pdl b/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
+index eeba38b..6c6592b 100644
+--- a/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
+@@ -141,3 +141,5 @@ experimental domain Extensions
+     returns
+       string id
+       string version
++      # The verified update is staged and the old version is still active.
++      boolean pendingActivation

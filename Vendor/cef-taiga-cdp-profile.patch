@@ -1,0 +1,20 @@
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -518,8 +518,16 @@
+   // debugging socket. Preserve page sessions while allowing the embedder's
+   // explicit browser-wide process/window commands. Extension commands remain
+   // on their page target so their BrowserContext/profile stays unambiguous.
++  // These commands run on the page session to bind their context to the
++  // inspected profile, including when called without a browserContextId.
++  const bool profile_method =
++      method == "Browser.setPermission" ||
++      method == "Browser.grantPermissions" ||
++      method == "Browser.resetPermissions" ||
++      method == "Browser.setDownloadBehavior" ||
++      method == "Browser.cancelDownload";
+   const bool browser_method = method.starts_with("SystemInfo.") ||
+-                              method.starts_with("Browser.");
++                              (method.starts_with("Browser.") && !profile_method);
+   if (!browser_method ||
+       !base::CommandLine::ForCurrentProcess()->HasSwitch(
+           "taiga-browser-control")) {

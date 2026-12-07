@@ -1,0 +1,159 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TAIGA owned WebRTC loopback</title>
+<style>body{font:16px system-ui;background:#172832;color:#fff}canvas,video{width:320px;height:180px}</style>
+<h1>Local WebRTC loopback</h1>
+<p>Synthetic tracks only. No microphone, camera or remote server.</p>
+<canvas width="320" height="180"></canvas><video autoplay muted playsinline></video>
+<script>
+(() => {
+  let active;
+  const video = document.querySelector('video');
+  const canvas = document.querySelector('canvas');
+  const timeout = (test, milliseconds = 12000) => new Promise((resolve, reject) => {
+    const start = performance.now();
+    const timer = setInterval(() => {
+      if (test()) { clearInterval(timer); resolve(); }
+      else if (performance.now() - start > milliseconds) { clearInterval(timer); reject(new Error('Loopback timed out')); }
+    }, 50);
+  });
+  async function stop() {
+    if (!active) return {closed: true};
+    const state = active;
+    active = null;
+    cancelAnimationFrame(state.animation);
+    state.oscillator?.stop();
+    for (const track of state.tracks) track.stop();
+    for (const channel of state.channels) channel.close();
+    for (const peer of state.peers) peer.close();
+    if (state.audio) await state.audio.close();
+    video.pause();
+    video.srcObject = null;
+    return {closed: state.peers.every(p => p.connectionState === 'closed') && state.tracks.every(t => t.readyState === 'ended')};
+  }
+  async function stats(peer) {
+    const all = await peer.getStats();
+    const result = {video: [], audio: []};
+    all.forEach(entry => {
+      if (entry.type !== 'inbound-rtp' || !result[entry.kind]) return;
+      const codec = all.get(entry.codecId);
+      result[entry.kind].push({codec: codec?.mimeType, bytes: entry.bytesReceived,
+        frames: entry.framesDecoded || 0, samples: entry.totalSamplesReceived || 0});
+    });
+    return result;
+  }
+  async function start(codec, route = 'default') {
+    await stop();
+    const state = active = {peers: [], tracks: [], channels: [], messages: [], errors: [], candidates: [[], []]};
+    try {
+      const sender = new RTCPeerConnection({iceServers: []});
+      const receiver = new RTCPeerConnection({iceServers: []});
+      state.peers.push(sender, receiver);
+      const waiting = [[], []];
+      for (const [from, to, index] of [[sender, receiver, 1], [receiver, sender, 0]]) {
+        from.onicecandidate = event => {
+          if (!event.candidate) return;
+          state.candidates[index].push({type: event.candidate.type, protocol: event.candidate.protocol,
+            mdns: event.candidate.address?.endsWith('.local') === true});
+          // Optional diagnostic confines owned peer traffic to 127.0.0.1. It
+          // changes this fixture's signaling only, never browser/OS policy.
+          let candidate = event.candidate;
+          if (route === 'loopback' && candidate.type === 'host') {
+            const value = candidate.toJSON();
+            const fields = value.candidate.split(' '); fields[4] = '127.0.0.1';
+            value.candidate = fields.join(' '); candidate = new RTCIceCandidate(value);
+          }
+          if (to.remoteDescription) to.addIceCandidate(candidate).catch(e => state.errors.push(e.message));
+          else waiting[index].push(candidate);
+        };
+      }
+      receiver.ondatachannel = event => {
+        state.channels.push(event.channel);
+        event.channel.onmessage = message => event.channel.send(message.data);
+      };
+      const channel = sender.createDataChannel('taiga-owned-loopback');
+      state.channels.push(channel);
+      channel.onmessage = event => state.messages.push(event.data);
+      if (codec !== 'data') {
+        let frame = 0;
+        const paint = () => {
+          const context = canvas.getContext('2d');
+          context.fillStyle = `hsl(${frame++ % 360} 65% 35%)`;
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.fillStyle = '#fff'; context.fillText('TAIGA synthetic ' + frame, 20, 90);
+          state.paintedFrames = frame;
+          state.animation = requestAnimationFrame(paint);
+        };
+        paint();
+        const stream = canvas.captureStream(12);
+        state.audio = new AudioContext();
+        const destination = state.audio.createMediaStreamDestination();
+        state.oscillator = state.audio.createOscillator();
+        const gain = state.audio.createGain(); gain.gain.value = 0.05;
+        state.oscillator.connect(gain).connect(destination);
+        state.oscillator.start();
+        await state.audio.resume();
+        for (const track of destination.stream.getTracks()) stream.addTrack(track);
+        state.tracks.push(...stream.getTracks());
+        for (const track of stream.getTracks()) sender.addTrack(track, stream);
+        receiver.ontrack = event => {
+          state.tracks.push(event.track);
+          if (video.srcObject === event.streams[0]) return;
+          video.srcObject = event.streams[0];
+          video.play().catch(e => state.errors.push(e.message));
+        };
+        const capabilities = RTCRtpSender.getCapabilities('video').codecs;
+        const preferred = capabilities.filter(c => c.mimeType.toLowerCase() === 'video/' + codec.toLowerCase());
+        if (!preferred.length) throw new Error('Requested video codec unavailable: ' + codec);
+        sender.getTransceivers().find(t => t.sender.track.kind === 'video').setCodecPreferences(preferred);
+      }
+      await sender.setLocalDescription(await sender.createOffer());
+      await receiver.setRemoteDescription(sender.localDescription);
+      for (const candidate of waiting[1]) await receiver.addIceCandidate(candidate);
+      await receiver.setLocalDescription(await receiver.createAnswer());
+      await sender.setRemoteDescription(receiver.localDescription);
+      for (const candidate of waiting[0]) await sender.addIceCandidate(candidate);
+      await timeout(() => sender.connectionState === 'connected' && receiver.connectionState === 'connected' && channel.readyState === 'open');
+      channel.send('taiga-owned-ping');
+      await timeout(() => state.messages.includes('taiga-owned-ping'));
+      let received;
+      if (codec !== 'data') {
+        const startTime = performance.now();
+        while (performance.now() - startTime < 10000) {
+          received = await stats(receiver);
+          if (received.video.some(s => s.frames > 2) && received.audio.some(s => s.samples > 0)) break;
+          await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (!received.video.some(s => s.frames > 2) || !received.audio.some(s => s.samples > 0)) throw new Error('No decoded video/audio samples');
+        await new Promise(resolve => setTimeout(resolve, 400));
+        const later = await stats(receiver);
+        if (!(later.video[0].frames > received.video[0].frames && later.audio[0].samples > received.audio[0].samples)) throw new Error('Media stopped advancing');
+        received = later;
+      }
+      return {connected: state.peers.every(p => p.connectionState === 'connected'), echo: state.messages.includes('taiga-owned-ping'),
+        codec, route, received, audioState: state.audio?.state, videoWidth: video.videoWidth, errors: state.errors.slice()};
+    } catch (error) {
+      const pairs = [];
+      for (const peer of state.peers) (await peer.getStats()).forEach(s => {
+        if (s.type === 'candidate-pair') pairs.push({state: s.state, sent: s.bytesSent, received: s.bytesReceived,
+          requestsSent: s.requestsSent, requestsReceived: s.requestsReceived, nominated: s.nominated});
+      });
+      const diagnostic = {peers: state.peers.map(p => ({connection: p.connectionState, ice: p.iceConnectionState,
+        gathering: p.iceGatheringState, signaling: p.signalingState})), candidates: state.candidates, pairs, errors: state.errors,
+        visibility: document.visibilityState, paintedFrames: state.paintedFrames,
+        audio: state.audio ? {state: state.audio.state, time: state.audio.currentTime} : null,
+        received: state.peers.length > 1 ? await stats(state.peers[1]) : null};
+      await stop(); throw new Error(error.message + ' ' + JSON.stringify(diagnostic));
+    }
+  }
+  async function ping() {
+    const state = active;
+    if (!state || state.channels[0].readyState !== 'open') throw new Error('No open data channel');
+    const message = 'taiga-owned-ping-' + state.messages.length;
+    state.channels[0].send(message);
+    await timeout(() => state.messages.includes(message));
+    return true;
+  }
+  window.taigaLoopback = {start, stop, ping, get peers() { return active?.peers.slice() || []; }};
+})();
+</script>

@@ -1,0 +1,285 @@
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -7,6 +7,8 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <set>
++#include <map>
++#include <vector>
+ 
+ #include "base/base64.h"
+ #include "base/command_line.h"
+@@ -14,6 +16,8 @@
+ #include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
++#include "base/no_destructor.h"
++#include "base/unguessable_token.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+@@ -47,6 +51,10 @@
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/navigation_entry_restore_context.h"
+ #include "content/public/browser/restore_type.h"
++#include "content/browser/renderer_host/frame_tree_node.h"
++#include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/weak_document_ptr.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/common/content_features.h"
+ #include "third_party/blink/public/common/page/page_zoom.h"
+@@ -65,11 +73,145 @@
+   return jpeg ? base::Base64Encode(*jpeg) : std::string();
+ }
+ 
++
++constexpr size_t kMemoryFrameLimit = 32;
++struct MemoryFrameLease {
++  base::TimeTicks captured;
++  std::vector<content::WeakDocumentPtr> documents;
++};
++using MemoryFrameLeases = std::map<std::string, MemoryFrameLease>;
++MemoryFrameLeases& FrameLeases() {
++  static base::NoDestructor<MemoryFrameLeases> leases;
++  return *leases;
++}
++
++bool CollectMemoryFrames(content::WebContents* contents,
++                         std::vector<content::RenderFrameHost*>* frames) {
++  auto* root = contents->GetPrimaryMainFrame();
++  if (!root) {
++    return false;
++  }
++  bool complete = true;
++  using Action = content::RenderFrameHost::FrameIterationAction;
++  root->ForEachRenderFrameHostWithAction([&](content::RenderFrameHost* frame) {
++    if (!frame->IsActive() || !frame->IsRenderFrameLive() ||
++        frames->size() >= kMemoryFrameLimit) {
++      complete = false;
++      return Action::kStop;
++    }
++    // Script-created frames receive randomized unique names and Chromium
++    // deliberately prunes their history entries. They cannot safely recover
++    // state after discard. Inner WebContents also own a separate controller.
++    auto* node = content::FrameTreeNode::GloballyFindByID(frame->GetFrameTreeNodeId());
++    if (frame != root &&
++        (!frame->GetParent() || !node ||
++         node->unique_name().find("<!--dynamicFrame") != std::string::npos)) {
++      complete = false;
++      return Action::kStop;
++    }
++    frames->push_back(frame);
++    return Action::kContinue;
++  });
++  return complete && !frames->empty();
++}
++
++base::DictValue CaptureMemoryFrames(content::WebContents* contents,
++                                    const base::DictValue* params) {
++  base::DictValue result;
++  result.Set("ready", false);
++  const auto* url = params ? params->FindString("url") : nullptr;
++  if (!url || contents->IsLoading() || contents->WasDiscarded() ||
++      contents->GetBrowserContext()->IsOffTheRecord() ||
++      contents->GetLastCommittedURL().spec() != *url ||
++      !contents->GetLastCommittedURL().SchemeIsHTTPOrHTTPS()) {
++    return result;
++  }
++  std::vector<content::RenderFrameHost*> frames;
++  if (!CollectMemoryFrames(contents, &frames)) {
++    return result;
++  }
++  auto& leases = FrameLeases();
++  const auto now = base::TimeTicks::Now();
++  for (auto it = leases.begin(); it != leases.end();) {
++    if (now - it->second.captured > base::Seconds(5) ||
++        !it->second.documents.front().AsRenderFrameHostIfValid()) {
++      it = leases.erase(it);
++    } else {
++      ++it;
++    }
++  }
++  if (leases.size() >= 64) {
++    return result;
++  }
++  const std::set<content::RenderFrameHost*> members(frames.begin(), frames.end());
++  base::ListValue rows;
++  MemoryFrameLease lease{now, {}};
++  for (auto* frame : frames) {
++    base::DictValue row;
++    row.Set("id", frame->GetDevToolsFrameToken().ToString());
++    if (frame != frames.front()) {
++      auto* parent = frame->GetParentOrOuterDocumentOrEmbedder();
++      if (!parent || !members.contains(parent)) {
++        return result;
++      }
++      row.Set("parent", parent->GetDevToolsFrameToken().ToString());
++    }
++    rows.Append(std::move(row));
++    lease.documents.push_back(frame->GetWeakDocumentPtr());
++  }
++  const auto proof = base::UnguessableToken::Create().ToString();
++  leases.emplace(proof, std::move(lease));
++  result.Set("ready", true);
++  result.Set("proof", proof);
++  result.Set("rootFrame", frames.front()->GetDevToolsFrameToken().ToString());
++  result.Set("frames", std::move(rows));
++  return result;
++}
++
++bool ConsumeMemoryFrameLease(content::WebContents* contents,
++                             const base::DictValue* params) {
++  const auto* proof = params ? params->FindString("frameProof") : nullptr;
++  auto& leases = FrameLeases();
++  if (!proof) {
++    return false;
++  }
++  auto found = leases.find(*proof);
++  if (found == leases.end()) {
++    return false;
++  }
++  auto lease = std::move(found->second);
++  leases.erase(found);
++  if (base::TimeTicks::Now() - lease.captured > base::Seconds(5) ||
++      lease.documents.empty() ||
++      lease.documents.front().AsRenderFrameHostIfValid() !=
++          contents->GetPrimaryMainFrame()) {
++    return false;
++  }
++  std::set<content::RenderFrameHost*> inspected;
++  for (const auto& document : lease.documents) {
++    auto* frame = document.AsRenderFrameHostIfValid();
++    if (!frame || !inspected.insert(frame).second) {
++      return false;
++    }
++  }
++  std::vector<content::RenderFrameHost*> current;
++  return CollectMemoryFrames(contents, &current) &&
++         current.size() == inspected.size() &&
++         std::ranges::all_of(current, [&](auto* frame) {
++           return inspected.contains(frame);
++         });
++}
++
+ // Only a local, trusted embedder can call this. Keep the WebContents and
+ // navigation controller so the tab and all of its history remain intact.
+-bool DiscardInactivePage(content::WebContents* contents,
++bool CanSuspendInactivePage(content::WebContents* contents,
+                          const base::DictValue* params) {
+   if (!base::FeatureList::IsEnabled(features::kWebContentsDiscard)) {
++    return false;
++  }
++
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-memory-frames") &&
++      !ConsumeMemoryFrameLease(contents, params)) {
+     return false;
+   }
+ 
+@@ -120,10 +262,27 @@
+     }
+   }
+ 
++  return true;
++}
++
++bool DiscardInactivePage(content::WebContents* contents,
++                         const base::DictValue* params) {
++  if (!CanSuspendInactivePage(contents, params)) {
++    return false;
++  }
+   auto* tab = resource_coordinator::TabLifecycleUnitExternal::FromWebContents(
+       contents);
+   return tab && tab->DiscardTab(mojom::LifecycleUnitDiscardReason::EXTERNAL) &&
+          contents->WasDiscarded();
++}
++
++bool FreezeInactivePage(content::WebContents* contents,
++                        const base::DictValue* params) {
++  if (!CanSuspendInactivePage(contents, params)) {
++    return false;
++  }
++  contents->SetPageFrozen(true);
++  return true;
+ }
+ 
+ bool WakeDiscardedPage(content::WebContents* contents,
+@@ -415,6 +574,78 @@
+     return message_id;
+   }
+ 
++  if (method == "TAIGA.memoryFrames" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-memory-frames")) {
++    base::DictValue message;
++    message.Set("id", message_id);
++    message.Set("result", CaptureMemoryFrames(inspected_contents_, params));
++    std::string wire;
++    if (base::JSONWriter::Write(message, &wire)) {
++      DispatchProtocolMessage(nullptr, base::as_bytes(base::span(wire)));
++    }
++    return message_id;
++  }
++
++  if (method == "TAIGA.flushMemoryState" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-memory-frames")) {
++    content::RenderFrameHost* frame = nullptr;
++    const auto* proof = params ? params->FindString("frameProof") : nullptr;
++    const auto* id = params ? params->FindString("frameId") : nullptr;
++    auto& leases = FrameLeases();
++    auto found = proof ? leases.find(*proof) : leases.end();
++    if (id && found != leases.end() &&
++        base::TimeTicks::Now() - found->second.captured <= base::Seconds(5) &&
++        found->second.documents.front().AsRenderFrameHostIfValid() ==
++            inspected_contents_->GetPrimaryMainFrame()) {
++      for (const auto& document : found->second.documents) {
++        auto* candidate = document.AsRenderFrameHostIfValid();
++        if (candidate && candidate->IsRenderFrameLive() &&
++            candidate->GetDevToolsFrameToken().ToString() == *id) {
++          frame = candidate;
++          break;
++        }
++      }
++    }
++    auto reply = base::BindOnce(
++        [](base::WeakPtr<CefDevToolsController> self, int request,
++           content::WeakDocumentPtr document, bool flushed) {
++          if (!self) {
++            return;
++          }
++          base::DictValue result;
++          result.Set("flushed", flushed && document.AsRenderFrameHostIfValid());
++          base::DictValue message;
++          message.Set("id", request);
++          message.Set("result", std::move(result));
++          std::string wire;
++          if (base::JSONWriter::Write(message, &wire)) {
++            self->DispatchProtocolMessage(nullptr, base::as_bytes(base::span(wire)));
++          }
++        },
++        weak_ptr_factory_.GetWeakPtr(), message_id,
++        frame ? frame->GetWeakDocumentPtr() : content::WeakDocumentPtr());
++    if (frame) {
++      static_cast<content::RenderFrameHostImpl*>(frame)->FlushStateForMemory(std::move(reply));
++    } else {
++      std::move(reply).Run(false);
++    }
++    return message_id;
++  }
++
++  if (method == "TAIGA.freezeInactive" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-memory-frames")) {
++    base::DictValue result;
++    result.Set("frozen", FreezeInactivePage(inspected_contents_, params));
++    base::DictValue message;
++    message.Set("id", message_id);
++    message.Set("result", std::move(result));
++    std::string wire;
++    if (base::JSONWriter::Write(message, &wire)) {
++      DispatchProtocolMessage(nullptr, base::as_bytes(base::span(wire)));
++    }
++    return message_id;
++  }
++
+   if ((method == "TAIGA.discardInactive" || method == "TAIGA.wakeDiscarded") &&
+       base::CommandLine::ForCurrentProcess()->HasSwitch(
+           "taiga-retained-discard")) {

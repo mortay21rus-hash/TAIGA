@@ -1,0 +1,31 @@
+diff --git a/libcef/browser/chrome/chrome_content_browser_client_cef.cc b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
+--- a/libcef/browser/chrome/chrome_content_browser_client_cef.cc
++++ b/libcef/browser/chrome/chrome_content_browser_client_cef.cc
+@@ -43,6 +43,7 @@
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "content/public/browser/weak_document_ptr.h"
+ #include "content/public/common/content_switches.h"
++#include "extensions/common/constants.h"
+ #include "net/ssl/ssl_cert_request_info.h"
+ #include "net/ssl/ssl_private_key.h"
+ #include "third_party/blink/public/common/web_preferences/web_preferences.h"
+@@ -496,11 +497,18 @@
+     network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+     bool is_for_network_service) {
++  // Extension-owned requests need Chrome's final header client for DNR edits
++  // after CORS header synthesis. Opt out of CEF resource interception for those
++  // factories only; regular pages retain the existing CEF path.
++  const bool use_extension_network =
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-extension-network") &&
++      request_initiator.scheme() == extensions::kExtensionScheme;
+   // Don't intercept requests for Profiles that were not created by CEF.
+   // For example, the User Manager profile created via
+   // profiles::CreateSystemProfileForUserManager.
+   auto profile = Profile::FromBrowserContext(browser_context);
+-  if (!CefBrowserContext::FromProfile(profile)) {
++  if (use_extension_network || !CefBrowserContext::FromProfile(profile)) {
+     ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+         browser_context, frame, render_process_id, type, request_initiator,
+         isolation_info, navigation_id, ukm_source_id, factory_builder,

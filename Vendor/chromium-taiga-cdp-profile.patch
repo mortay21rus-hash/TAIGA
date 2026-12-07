@@ -1,0 +1,272 @@
+--- a/content/browser/devtools/protocol/browser_handler.h
++++ b/content/browser/devtools/protocol/browser_handler.h
+@@ -10,8 +10,8 @@
+ #include "base/containers/flat_map.h"
+ #include "base/containers/flat_set.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_ptr.h"
+ #include "base/metrics/histogram.h"
+-#include "base/types/optional_ref.h"
+ #include "components/download/public/common/download_item.h"
+ #include "content/browser/devtools/protocol/browser.h"
+ #include "content/browser/devtools/protocol/devtools_domain_handler.h"
+@@ -38,6 +38,12 @@
+   ~BrowserHandler() override;
+ 
+   static Response FindBrowserContext(
++      const std::optional<std::string>& browser_context_id,
++      BrowserContext** browser_context);
++
++  static bool UsesTargetBrowserContext(DevToolsSession* session);
++  static Response FindBrowserContextForSession(
++      DevToolsSession* session,
+       const std::optional<std::string>& browser_context_id,
+       BrowserContext** browser_context);
+ 
+@@ -116,9 +122,9 @@
+   void DownloadWillBegin(FrameTreeNode* ftn, download::DownloadItem* item);
+ 
+  private:
+-  // Adds the `browser_context_id` to contexts_with_overridden_permissions_.
+-  void UpdateContextsWithOverriddenPermissions(
+-      base::optional_ref<const std::string> browser_context_id);
++  static void RecordPermissionOverride(
++      base::WeakPtr<BrowserHandler> handler,
++      base::WeakPtr<BrowserContext> browser_context);
+ 
+   void SetDownloadEventsEnabled(bool enabled);
+ 
+@@ -131,7 +137,8 @@
+       bool get_delta);
+ 
+   std::unique_ptr<Browser::Frontend> frontend_;
+-  base::flat_set<std::string> contexts_with_overridden_permissions_;
++  base::flat_map<std::string, base::WeakPtr<BrowserContext>>
++      contexts_with_overridden_permissions_;
+   base::flat_map<
+       std::string,
+       DevToolsDownloadManagerDelegate::DownloadBehaviorOverrideHandle>
+--- a/content/browser/devtools/protocol/browser_handler.cc
++++ b/content/browser/devtools/protocol/browser_handler.cc
+@@ -92,19 +92,11 @@
+ BrowserHandler::~BrowserHandler() = default;
+ 
+ Response BrowserHandler::Disable() {
+-  // TODO: this leaks context ids for all contexts with overridden permissions.
+-  for (auto& browser_context_id : contexts_with_overridden_permissions_) {
+-    content::BrowserContext* browser_context = nullptr;
+-    std::string error;
+-    std::optional<std::string> context_id =
+-        browser_context_id == ""
+-            ? std::nullopt
+-            : std::optional<std::string>(browser_context_id);
+-    FindBrowserContext(context_id, &browser_context);
+-    if (browser_context) {
+-      PermissionControllerImpl* permission_controller =
+-          PermissionControllerImpl::FromBrowserContext(browser_context);
+-      permission_controller->ResetPermissionOverrides(base::DoNothing());
++  for (const auto& [id, browser_context] :
++       contexts_with_overridden_permissions_) {
++    if (browser_context && !browser_context->ShutdownStarted()) {
++      PermissionControllerImpl::FromBrowserContext(browser_context.get())
++          ->ResetPermissionOverrides(base::DoNothing());
+     }
+   }
+   contexts_with_overridden_permissions_.clear();
+@@ -386,6 +378,36 @@
+ }
+ 
+ // static
++bool BrowserHandler::UsesTargetBrowserContext(DevToolsSession* session) {
++  // This includes extension debugger sessions. Storage still applies its
++  // existing client URL checks when reading or writing cookies.
++  return base::CommandLine::ForCurrentProcess()->HasSwitch(
++             "taiga-browser-control") &&
++         session->GetAgentHost()->GetType() != DevToolsAgentHost::kTypeBrowser;
++}
++
++// static
++Response BrowserHandler::FindBrowserContextForSession(
++    DevToolsSession* session,
++    const std::optional<std::string>& browser_context_id,
++    BrowserContext** browser_context) {
++  if (!UsesTargetBrowserContext(session)) {
++    return FindBrowserContext(browser_context_id, browser_context);
++  }
++
++  auto* context = session->GetAgentHost()->GetBrowserContext();
++  if (!context || context->ShutdownStarted()) {
++    return Response::ServerError("The target has no browser context");
++  }
++  if (browser_context_id && *browser_context_id != context->UniqueId()) {
++    return Response::InvalidParams(
++        "Browser context does not belong to this target");
++  }
++  *browser_context = context;
++  return Response::Success();
++}
++
++// static
+ std::vector<BrowserHandler*> BrowserHandler::ForAgentHost(
+     DevToolsAgentHostImpl* host) {
+   return host->HandlersByName<BrowserHandler>(Browser::Metainfo::domainName);
+@@ -400,7 +422,8 @@
+     std::unique_ptr<protocol::Browser::Backend::SetPermissionCallback>
+         callback) {
+   BrowserContext* browser_context = nullptr;
+-  Response response = FindBrowserContext(browser_context_id, &browser_context);
++  Response response = FindBrowserContextForSession(
++      session(), browser_context_id, &browser_context);
+   if (!response.IsSuccess()) {
+     callback->sendFailure(response);
+     return;
+@@ -448,24 +471,22 @@
+       permission_status,
+       base::BindOnce(
+           [](base::WeakPtr<BrowserHandler> browser_handler,
+-             std::optional<std::string> browser_context_id,
++             base::WeakPtr<BrowserContext> browser_context,
+              std::unique_ptr<protocol::Browser::Backend::SetPermissionCallback>
+                  callback,
+              PermissionType type,
+              PermissionControllerImpl::OverrideStatus status) {
+             if (status ==
+                 PermissionControllerImpl::OverrideStatus::kOverrideSet) {
+-              if (browser_handler) {
+-                browser_handler->UpdateContextsWithOverriddenPermissions(
+-                    browser_context_id);
+-              }
++              RecordPermissionOverride(std::move(browser_handler),
++                                       std::move(browser_context));
+               callback->sendSuccess();
+             } else {
+               callback->sendFailure(Response::InvalidParams(
+                   "Permission can't be granted in current context."));
+             }
+           },
+-          weak_ptr_factory_.GetWeakPtr(), browser_context_id,
++          weak_ptr_factory_.GetWeakPtr(), browser_context->GetWeakPtr(),
+           std::move(callback), type));
+ }
+ 
+@@ -477,7 +498,8 @@
+     std::unique_ptr<protocol::Browser::Backend::GrantPermissionsCallback>
+         callback) {
+   BrowserContext* browser_context = nullptr;
+-  Response response = FindBrowserContext(browser_context_id, &browser_context);
++  Response response = FindBrowserContextForSession(
++      session(), browser_context_id, &browser_context);
+   if (!response.IsSuccess()) {
+     callback->sendFailure(response);
+     return;
+@@ -511,23 +533,21 @@
+       overridden_origin, overridden_origin, internal_permissions,
+       base::BindOnce(
+           [](base::WeakPtr<BrowserHandler> browser_handler,
+-             std::optional<std::string> browser_context_id,
++             base::WeakPtr<BrowserContext> browser_context,
+              std::unique_ptr<
+                  protocol::Browser::Backend::GrantPermissionsCallback> callback,
+              PermissionControllerImpl::OverrideStatus status) {
+             if (status ==
+                 PermissionControllerImpl::OverrideStatus::kOverrideSet) {
+-              if (browser_handler) {
+-                browser_handler->UpdateContextsWithOverriddenPermissions(
+-                    browser_context_id);
+-              }
++              RecordPermissionOverride(std::move(browser_handler),
++                                       std::move(browser_context));
+               callback->sendSuccess();
+             } else {
+               callback->sendFailure(Response::InvalidParams(
+                   "Permission can't be granted in current context."));
+             }
+           },
+-          weak_ptr_factory_.GetWeakPtr(), browser_context_id,
++          weak_ptr_factory_.GetWeakPtr(), browser_context->GetWeakPtr(),
+           std::move(callback)));
+ }
+ 
+@@ -536,7 +556,8 @@
+     std::unique_ptr<protocol::Browser::Backend::ResetPermissionsCallback>
+         callback) {
+   BrowserContext* browser_context = nullptr;
+-  Response response = FindBrowserContext(browser_context_id, &browser_context);
++  Response response = FindBrowserContextForSession(
++      session(), browser_context_id, &browser_context);
+   if (!response.IsSuccess()) {
+     callback->sendFailure(response);
+     return;
+@@ -546,13 +567,24 @@
+   permission_controller->ResetPermissionOverrides(base::BindOnce(
+       &protocol::Browser::Backend::ResetPermissionsCallback::sendSuccess,
+       std::move(callback)));
+-  contexts_with_overridden_permissions_.erase(browser_context_id.value_or(""));
+-}
+-
+-void BrowserHandler::UpdateContextsWithOverriddenPermissions(
+-    base::optional_ref<const std::string> browser_context_id) {
+-  contexts_with_overridden_permissions_.insert(
+-      browser_context_id.has_value() ? browser_context_id.value() : "");
++  contexts_with_overridden_permissions_.erase(browser_context->UniqueId());
++}
++
++// static
++void BrowserHandler::RecordPermissionOverride(
++    base::WeakPtr<BrowserHandler> handler,
++    base::WeakPtr<BrowserContext> browser_context) {
++  if (!browser_context || browser_context->ShutdownStarted()) {
++    return;
++  }
++  if (handler) {
++    handler->contexts_with_overridden_permissions_.insert_or_assign(
++        browser_context->UniqueId(), browser_context);
++  } else {
++    // The request can finish after its page session detached.
++    PermissionControllerImpl::FromBrowserContext(browser_context.get())
++        ->ResetPermissionOverrides(base::DoNothing());
++  }
+ }
+ 
+ Response BrowserHandler::SetDownloadBehavior(
+@@ -561,7 +593,8 @@
+     std::optional<std::string> download_path,
+     std::optional<bool> events_enabled) {
+   BrowserContext* browser_context = nullptr;
+-  Response response = FindBrowserContext(browser_context_id, &browser_context);
++  Response response = FindBrowserContextForSession(
++      session(), browser_context_id, &browser_context);
+   if (!response.IsSuccess())
+     return response;
+   response = DoSetDownloadBehavior(behavior, browser_context,
+@@ -625,7 +658,8 @@
+     const std::string& guid,
+     std::optional<std::string> browser_context_id) {
+   BrowserContext* browser_context = nullptr;
+-  Response response = FindBrowserContext(browser_context_id, &browser_context);
++  Response response = FindBrowserContextForSession(
++      session(), browser_context_id, &browser_context);
+   if (!response.IsSuccess())
+     return response;
+   auto* delegate =
+--- a/content/browser/devtools/protocol/storage_handler.cc
++++ b/content/browser/devtools/protocol/storage_handler.cc
+@@ -924,14 +924,15 @@
+     const std::optional<std::string>& browser_context_id,
+     StoragePartition** storage_partition) {
+   if (browser_context_id.has_value() &&
+-      host_->GetType() != DevToolsAgentHost::kTypeBrowser) {
++      host_->GetType() != DevToolsAgentHost::kTypeBrowser &&
++      !BrowserHandler::UsesTargetBrowserContext(session())) {
+     return Response::InvalidParams(
+         "browserContextId is only allowed for Browser target");
+   }
+ 
+   BrowserContext* browser_context = nullptr;
+-  Response response =
+-      BrowserHandler::FindBrowserContext(browser_context_id, &browser_context);
++  Response response = BrowserHandler::FindBrowserContextForSession(
++      session(), browser_context_id, &browser_context);
+   if (!response.IsSuccess()) {
+     return response;
+   }

@@ -1,0 +1,157 @@
+diff --git a/libcef/browser/devtools/devtools_controller.cc b/libcef/browser/devtools/devtools_controller.cc
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -5,6 +5,8 @@
+ #include "cef/libcef/browser/devtools/devtools_controller.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <set>
+ 
+ #include "base/base64.h"
+ #include "base/command_line.h"
+@@ -23,6 +25,7 @@
+ #include "chrome/browser/download/download_core_service.h"
+ #include "chrome/browser/download/download_core_service_factory.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "components/prefs/pref_service.h"
+ #include "components/viz/common/frame_sinks/copy_output_request.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "components/viz/common/surfaces/surface_id.h"
+@@ -32,11 +35,13 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/download_manager.h"
++#include "content/public/browser/host_zoom_map.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/navigation_entry_restore_context.h"
+ #include "content/public/browser/restore_type.h"
+ #include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/page/page_zoom.h"
+ #include "third_party/blink/public/common/page_state/page_state.h"
+ #include "ui/gfx/codec/jpeg_codec.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -133,6 +138,102 @@
+ 
+   controller.Restore(*selected, content::RestoreType::kRestored, &entries);
+   controller.LoadIfNecessary();
++}
++
++bool IsSiteZoomHost(const std::string& host) {
++  if (host.empty() || host.size() > 253) {
++    return false;
++  }
++  const GURL url("https://" + host + "/");
++  return url.is_valid() && url.host() == host && url.path() == "/" &&
++         !url.has_port() && !url.has_username() && !url.has_password() &&
++         !url.has_query() && !url.has_ref();
++}
++
++bool IsSiteZoomLevel(double level) {
++  const double factor = blink::ZoomLevelToZoomFactor(level);
++  return std::isfinite(level) && factor >= blink::kMinimumBrowserZoomFactor &&
++         factor <= blink::kMaximumBrowserZoomFactor;
++}
++
++// Work with the profile's real zoom map. Updating only the persisted
++// dictionary would leave already-open documents and the live map stale.
++base::DictValue SiteZoom(content::WebContents* contents,
++                         const base::DictValue* params) {
++  auto* context = contents->GetBrowserContext();
++  base::DictValue result;
++  result.Set("status", "invalid");
++  if (context->IsOffTheRecord()) {
++    return result;
++  }
++  auto* map = content::HostZoomMap::GetDefaultForBrowserContext(context);
++  const double default_level = map->GetDefaultZoomLevel();
++  const auto* entries = params ? params->FindList("entries") : nullptr;
++  if (params && params->contains("entries") &&
++      (!entries || entries->empty() || entries->size() > 256)) {
++    return result;
++  }
++
++  auto existing = map->GetAllZoomLevels();
++  std::vector<std::pair<std::string, double>> changes;
++  if (entries) {
++    const auto expected_default = params->FindDouble("defaultLevel");
++    if (!expected_default ||
++        !blink::ZoomValuesEqual(*expected_default, default_level)) {
++      result.Set("status", "stale");
++      return result;
++    }
++
++    std::set<std::string> seen;
++    for (const auto& item : *entries) {
++      const auto* row = item.GetIfDict();
++      const auto* host = row ? row->FindString("host") : nullptr;
++      const auto level = row ? row->FindDouble("level") : std::nullopt;
++      if (!host || !level || !IsSiteZoomHost(*host) ||
++          !IsSiteZoomLevel(*level) ||
++          blink::ZoomValuesEqual(*level, default_level) ||
++          !seen.insert(*host).second) {
++        return result;
++      }
++      if (std::ranges::any_of(existing, [host](const auto& change) {
++            return change.host == *host &&
++                   (change.mode == content::HostZoomMap::ZOOM_CHANGED_FOR_HOST ||
++                    change.scheme == "http" || change.scheme == "https");
++          })) {
++        result.Set("status", "stale");
++        return result;
++      }
++      changes.emplace_back(*host, *level);
++    }
++  }
++
++  if (existing.size() + changes.size() > 4096) {
++    result.Set("status", "tooMany");
++    return result;
++  }
++  for (const auto& [host, level] : changes) {
++    map->SetZoomLevelForHost(host, level);
++  }
++  if (!changes.empty()) {
++    Profile::FromBrowserContext(context)->GetPrefs()->CommitPendingWrite();
++    existing = map->GetAllZoomLevels();
++  }
++
++  base::ListValue sites;
++  for (const auto& entry : existing) {
++    if (entry.mode == content::HostZoomMap::ZOOM_CHANGED_FOR_HOST &&
++        IsSiteZoomHost(entry.host) && IsSiteZoomLevel(entry.zoom_level)) {
++      base::DictValue site;
++      site.Set("host", entry.host);
++      site.Set("level", entry.zoom_level);
++      sites.Append(std::move(site));
++    }
++  }
++  result.Set("status", "ok");
++  result.Set("defaultLevel", default_level);
++  result.Set("entries", std::move(sites));
++  result.Set("added", static_cast<int>(changes.size()));
++  return result;
+ }
+ 
+ }  // namespace
+@@ -206,6 +307,19 @@
+     return message_id;
+   }
+ 
++  if (method == "TAIGA.siteZoom" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-site-zoom-import")) {
++    base::DictValue message;
++    message.Set("id", message_id);
++    message.Set("result", SiteZoom(inspected_contents_, params));
++    std::string wire;
++    if (base::JSONWriter::Write(message, &wire)) {
++      DispatchProtocolMessage(nullptr, base::as_bytes(base::span(wire)));
++    }
++    return message_id;
++  }
++
+   if (method == "TAIGA.reconnectDownloads" &&
+       base::CommandLine::ForCurrentProcess()->HasSwitch(
+           "taiga-resumable-shutdown")) {

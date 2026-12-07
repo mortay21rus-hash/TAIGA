@@ -1,0 +1,45 @@
+--- a/libcef/browser/views/ns_window.mm
++++ b/libcef/browser/views/ns_window.mm
+@@ -4,6 +4,7 @@
+ 
+ #include "cef/libcef/browser/views/ns_window.h"
+ 
++#include "base/command_line.h"
+ #include "base/i18n/rtl.h"
+ #include "components/remote_cocoa/app_shim/native_widget_ns_window_bridge.h"
+ #include "components/remote_cocoa/common/native_widget_ns_window_host.mojom.h"
+@@ -98,6 +99,13 @@
+ 
+ // NSWindow (PrivateAPI) overrides.
+ + (Class)frameViewClassForStyleMask:(NSUInteger)windowStyle {
++  // Embedded TAIGA surfaces use the normal borderless frame, without the
++  // rounded titled-window frame inside the outer native browser window.
++  if (!(windowStyle & NSWindowStyleMaskTitled) &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-square-embedded-surfaces")) {
++    return [super frameViewClassForStyleMask:windowStyle];
++  }
+   if (Class custom_frame = [CefThemeFrame class]) {
+     return custom_frame;
+   }
+--- a/libcef/browser/views/native_widget_mac.mm
++++ b/libcef/browser/views/native_widget_mac.mm
+@@ -4,6 +4,7 @@
+ 
+ #include "cef/libcef/browser/views/native_widget_mac.h"
+ 
++#include "base/command_line.h"
+ #include "cef/include/views/cef_window.h"
+ #include "cef/include/views/cef_window_delegate.h"
+ #include "cef/libcef/browser/views/ns_window.h"
+@@ -86,6 +87,10 @@
+       NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
+ 
+   const bool is_frameless = window_delegate_->IsFrameless(window_);
++  if (is_frameless && base::CommandLine::ForCurrentProcess()->HasSwitch(
++                          "taiga-square-embedded-surfaces")) {
++    style_mask = NSWindowStyleMaskBorderless;
++  }
+   const auto accepts_first_mouse = window_delegate_->AcceptsFirstMouse(window_);
+ 
+   auto window = [[CefNSWindow alloc] initWithStyle:style_mask

@@ -1,0 +1,92 @@
+diff --git a/libcef/browser/devtools/devtools_controller.cc b/libcef/browser/devtools/devtools_controller.cc
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -12,6 +12,7 @@
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/time/time.h"
+@@ -31,7 +32,12 @@
+ #include "content/public/browser/browser_context.h"
+ #include "content/public/browser/devtools_agent_host.h"
+ #include "content/public/browser/download_manager.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/navigation_entry.h"
++#include "content/public/browser/navigation_entry_restore_context.h"
++#include "content/public/browser/restore_type.h"
+ #include "content/public/browser/web_contents.h"
++#include "third_party/blink/public/common/page_state/page_state.h"
+ #include "ui/gfx/codec/jpeg_codec.h"
+ #include "ui/gfx/geometry/size.h"
+ 
+@@ -80,6 +86,53 @@
+     }
+   }
+   return true;
++}
++
++// Only the embedder's local ExecuteDevToolsMethod can call this. A page or
++// debugger cannot replace an existing history or restore renderer state.
++void RestoreNavigation(content::WebContents* contents,
++                       const base::DictValue* params) {
++  const auto* rows = params ? params->FindList("entries") : nullptr;
++  const auto selected = params ? params->FindInt("selected") : std::nullopt;
++  if (!rows || rows->size() < 2 || rows->size() > 13 || !selected ||
++      *selected < 0 || static_cast<size_t>(*selected) >= rows->size() ||
++      contents->GetBrowserContext()->IsOffTheRecord()) {
++    return;
++  }
++
++  auto& controller = contents->GetController();
++  if (controller.GetEntryCount() != 1 || controller.GetPendingEntry() ||
++      !controller.GetLastCommittedEntry()->IsInitialEntry()) {
++    return;
++  }
++
++  std::vector<std::unique_ptr<content::NavigationEntry>> entries;
++  auto restore_context = content::NavigationEntryRestoreContext::Create();
++  for (const auto& value : *rows) {
++    const auto* row = value.GetIfDict();
++    const auto* address = row ? row->FindString("url") : nullptr;
++    const auto* title = row ? row->FindString("title") : nullptr;
++    if (!address || address->size() > 4096 || !title || title->size() > 512) {
++      return;
++    }
++    const GURL url(*address);
++    if (!url.is_valid() || !url.SchemeIsHTTPOrHTTPS() || !url.has_host() ||
++        url.has_username() || url.has_password()) {
++      return;
++    }
++
++    auto entry = content::NavigationController::CreateNavigationEntry(
++        url, content::Referrer(), std::nullopt, std::nullopt,
++        ui::PAGE_TRANSITION_RELOAD, false, std::string(),
++        contents->GetBrowserContext(), nullptr);
++    entry->SetPageState(blink::PageState::CreateFromURL(entry->GetURL()),
++                        restore_context.get());
++    entry->SetTitle(base::UTF8ToUTF16(*title));
++    entries.push_back(std::move(entry));
++  }
++
++  controller.Restore(*selected, content::RestoreType::kRestored, &entries);
++  controller.LoadIfNecessary();
+ }
+ 
+ }  // namespace
+@@ -146,6 +199,13 @@
+     return message_id;
+   }
+ 
++  if (method == "TAIGA.restoreNavigation" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-portable-navigation")) {
++    RestoreNavigation(inspected_contents_, params);
++    return message_id;
++  }
++
+   if (method == "TAIGA.reconnectDownloads" &&
+       base::CommandLine::ForCurrentProcess()->HasSwitch(
+           "taiga-resumable-shutdown")) {

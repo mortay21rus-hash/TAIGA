@@ -1,0 +1,147 @@
+diff --git a/libcef/browser/chrome/chrome_browser_delegate.cc b/libcef/browser/chrome/chrome_browser_delegate.cc
+index 3c4eead6f..b27738901 100644
+--- a/libcef/browser/chrome/chrome_browser_delegate.cc
++++ b/libcef/browser/chrome/chrome_browser_delegate.cc
+@@ -6,6 +6,8 @@
+ 
+ #include <memory>
+ 
++#include "base/command_line.h"
++
+ #include "cef/libcef/browser/browser_contents_delegate.h"
+ #include "cef/libcef/browser/browser_host_base.h"
+ #include "cef/libcef/browser/browser_info_manager.h"
+@@ -404,6 +406,28 @@ bool ChromeBrowserDelegate::SupportsFramelessPictureInPicture() const {
+ 
+ std::optional<bool> ChromeBrowserDelegate::SupportsWindowFeature(
+     int feature) const {
++#if BUILDFLAG(IS_MAC)
++  // TAIGA supplies native browser controls. Chrome-created extension windows
++  // must retain their WebContents/tab IDs while omitting duplicate Chrome UI.
++  // Existing Views-hosted windows, DevTools and PiP keep their normal behavior.
++  if (!IsViewsHosted() &&
++      (browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL ||
++       browser_->GetType() == BrowserWindowInterface::TYPE_POPUP) &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome")) {
++    switch (static_cast<WindowFeatureController::WindowFeature>(feature)) {
++      case WindowFeatureController::WindowFeature::kFeatureTitleBar:
++      case WindowFeatureController::WindowFeature::kFeatureTabStrip:
++      case WindowFeatureController::WindowFeature::kFeatureToolbar:
++      case WindowFeatureController::WindowFeature::kFeatureLocationBar:
++      case WindowFeatureController::WindowFeature::kFeatureBookmarkBar:
++        return false;
++      case WindowFeatureController::WindowFeature::kFeatureNone:
++        break;
++    }
++  }
++#endif
++
+   // Override the default value from
+   // Browser::PictureInPictureBrowserSupportsWindowFeature.
+   if (static_cast<WindowFeatureController::WindowFeature>(feature) ==
+diff --git a/libcef/browser/devtools/devtools_controller.cc b/libcef/browser/devtools/devtools_controller.cc
+index c60f22d1a..05dd69a77 100644
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "cef/libcef/browser/devtools/devtools_controller.h"
+ 
++#include "base/command_line.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "cef/libcef/browser/devtools/devtools_util.h"
+@@ -17,6 +18,10 @@ CefDevToolsController::CefDevToolsController(
+ }
+ 
+ CefDevToolsController::~CefDevToolsController() {
++  if (browser_agent_host_) {
++    browser_agent_host_->DetachClient(this);
++    browser_agent_host_ = nullptr;
++  }
+   if (agent_host_) {
+     agent_host_->DetachClient(this);
+     AgentHostClosed(agent_host_.get());
+@@ -34,8 +39,13 @@ bool CefDevToolsController::SendDevToolsMessage(
+     return false;
+   }
+ 
+-  agent_host_->DispatchProtocolMessage(this,
+-                                       base::as_bytes(base::span(message)));
++  auto parsed = base::JSONReader::ReadDict(message, base::JSON_PARSE_RFC);
++  const std::string* method = parsed ? parsed->FindString("method") : nullptr;
++  auto* host = method ? AgentHostForMethod(*method) : agent_host_.get();
++  if (!host) {
++    return false;
++  }
++  host->DispatchProtocolMessage(this, base::as_bytes(base::span(message)));
+   return true;
+ }
+ 
+@@ -68,13 +78,21 @@ int CefDevToolsController::ExecuteDevToolsMethod(
+     return 0;
+   }
+ 
+-  agent_host_->DispatchProtocolMessage(
++  auto* host = AgentHostForMethod(method);
++  if (!host) {
++    return 0;
++  }
++  host->DispatchProtocolMessage(
+       this, base::as_bytes(base::span(protocol_message)));
+   return message_id;
+ }
+ 
+ void CefDevToolsController::AgentHostClosed(
+     content::DevToolsAgentHost* agent_host) {
++  if (agent_host == browser_agent_host_.get()) {
++    browser_agent_host_ = nullptr;
++    return;
++  }
+   DCHECK(agent_host == agent_host_.get());
+   agent_host_ = nullptr;
+   for (auto& observer : observers_) {
+@@ -140,3 +158,26 @@ bool CefDevToolsController::EnsureAgentHost() {
+   }
+   return !!agent_host_;
+ }
++
++content::DevToolsAgentHost* CefDevToolsController::AgentHostForMethod(
++    const std::string& method) {
++  // Native TAIGA control is authenticated in the embedder and has no remote
++  // debugging socket. Preserve page sessions while allowing the embedder's
++  // explicit browser-wide process/window commands. Extension commands remain
++  // on their page target so their BrowserContext/profile stays unambiguous.
++  const bool browser_method = method.starts_with("SystemInfo.") ||
++                              method.starts_with("Browser.");
++  if (!browser_method ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-browser-control")) {
++    return agent_host_.get();
++  }
++  if (!browser_agent_host_) {
++    browser_agent_host_ = content::DevToolsAgentHost::CreateForBrowser(
++        nullptr, content::DevToolsAgentHost::CreateServerSocketCallback());
++    if (browser_agent_host_ && !browser_agent_host_->AttachClient(this)) {
++      browser_agent_host_ = nullptr;
++    }
++  }
++  return browser_agent_host_.get();
++}
+diff --git a/libcef/browser/devtools/devtools_controller.h b/libcef/browser/devtools/devtools_controller.h
+index 81fa2b04b..454460f97 100644
+--- a/libcef/browser/devtools/devtools_controller.h
++++ b/libcef/browser/devtools/devtools_controller.h
+@@ -68,9 +68,11 @@ class CefDevToolsController : public content::DevToolsAgentHostClient {
+                                base::span<const uint8_t> message) override;
+ 
+   bool EnsureAgentHost();
++  content::DevToolsAgentHost* AgentHostForMethod(const std::string& method);
+ 
+   const raw_ptr<content::WebContents> inspected_contents_;
+   scoped_refptr<content::DevToolsAgentHost> agent_host_;
++  scoped_refptr<content::DevToolsAgentHost> browser_agent_host_;
+   int next_message_id_ = 1;
+ 
+   base::ObserverList<Observer> observers_;

@@ -1,0 +1,838 @@
+--- a/chrome/browser/devtools/BUILD.gn
++++ b/chrome/browser/devtools/BUILD.gn
+@@ -433,6 +433,7 @@
+       "//chrome/app:command_ids",
+       "//chrome/browser/badging",
+       "//chrome/browser/custom_handlers",
++      "//chrome/browser/history:history",
+       "//chrome/browser/private_verification_tokens",
+       "//chrome/browser/ui:browser_window_header",
+       "//chrome/browser/ui/media_router",
+@@ -441,6 +442,7 @@
+       "//components/constrained_window",
+       "//components/content_settings/core/common",
+       "//components/custom_handlers",
++      "//components/history/core/browser",
+       "//components/media_router/browser",
+       "//components/media_router/common/mojom:media_router",
+       "//components/origin_gating/core",
+--- a/chrome/browser/devtools/inspector_protocol_config.json
++++ b/chrome/browser/devtools/inspector_protocol_config.json
+@@ -39,8 +39,8 @@
+             },
+             {
+                 "domain": "Extensions",
+-                "include": [ "triggerAction", "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "getExtensions" ],
+-                "async": [ "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall" ]
++                "include": [ "triggerAction", "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "getExtensions", "importHistory" ],
++                "async": [ "loadUnpacked", "getStorageItems", "setStorageItems", "removeStorageItems", "clearStorageItems", "uninstall", "importHistory" ]
+             },
+             {
+                 "domain": "Security",
+--- a/chrome/browser/devtools/protocol/extensions_handler.cc
++++ b/chrome/browser/devtools/protocol/extensions_handler.cc
+@@ -5,12 +5,20 @@
+ #include "chrome/browser/devtools/protocol/extensions_handler.h"
+ 
+ #include <memory>
++#include <limits>
+ #include <string>
+ 
+ #include "base/command_line.h"
+ #include "base/files/file_path.h"
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/time/time.h"
++#include "chrome/browser/history/history_service_factory.h"
++#include "chrome/browser/profiles/profile.h"
++#include "components/history/core/browser/history_service.h"
++#include "components/history/core/browser/history_types.h"
++#include "ui/base/page_transition_types.h"
+ #include "chrome/browser/devtools/chrome_devtools_manager_delegate.h"
+ #include "chrome/browser/devtools/devtools_browser_context_manager.h"
+ #include "chrome/browser/devtools/protocol/extensions.h"
+@@ -227,6 +235,86 @@
+ 
+ ExtensionsHandler::~ExtensionsHandler() = default;
+ 
++void ExtensionsHandler::ImportHistory(
++    std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportPage>> pages,
++    std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportVisit>> visits,
++    std::unique_ptr<ImportHistoryCallback> callback) {
++  if (!allow_loading_extensions_ ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-browser-control")) {
++    callback->sendFailure(protocol::Response::ServerError("Method not available."));
++    return;
++  }
++  auto host = content::DevToolsAgentHost::GetForId(target_id_);
++  auto* context = host ? host->GetBrowserContext() : nullptr;
++  if (!context || context->IsOffTheRecord()) {
++    callback->sendFailure(protocol::Response::ServerError("No ordinary target profile."));
++    return;
++  }
++  if (pages->size() > 200000 || visits->size() > 1000000) {
++    callback->sendFailure(protocol::Response::InvalidParams("Import exceeds limits."));
++    return;
++  }
++  history::URLRows rows;
++  history::VisitVector visit_rows;
++  for (const auto& input : *pages) {
++    int64_t id = 0;
++    int64_t time = 0;
++    GURL url(input->GetUrl());
++    if (!base::StringToInt64(input->GetId(), &id) || id <= 0 ||
++        !base::StringToInt64(input->GetLastVisit(), &time) || time <= 0 ||
++        !url.is_valid() || !(url.SchemeIsHTTPOrHTTPS() || url.SchemeIsFile()) ||
++        input->GetVisitCount() < 0 || input->GetTypedCount() < 0) {
++      callback->sendFailure(protocol::Response::InvalidParams("Invalid imported page."));
++      return;
++    }
++    history::URLRow row(url);
++    row.set_id(id);
++    row.set_title(base::UTF8ToUTF16(input->GetTitle()));
++    row.set_visit_count(input->GetVisitCount());
++    row.set_typed_count(input->GetTypedCount());
++    row.set_last_visit(base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(time)));
++    row.set_hidden(input->GetHidden());
++    rows.push_back(std::move(row));
++  }
++  for (const auto& input : *visits) {
++    int64_t id = 0, page = 0, time = 0, from = 0, transition = 0, duration = 0;
++    if (!base::StringToInt64(input->GetId(), &id) || id <= 0 ||
++        !base::StringToInt64(input->GetPageId(), &page) || page <= 0 ||
++        !base::StringToInt64(input->GetTime(), &time) || time <= 0 ||
++        !base::StringToInt64(input->GetFromVisit(), &from) || from < 0 ||
++        !base::StringToInt64(input->GetTransition(), &transition) ||
++        transition < std::numeric_limits<int32_t>::min() ||
++        transition > std::numeric_limits<uint32_t>::max() ||
++        !ui::IsValidPageTransitionType(static_cast<int32_t>(transition)) ||
++        !base::StringToInt64(input->GetDuration(), &duration) || duration < 0) {
++      callback->sendFailure(protocol::Response::InvalidParams("Invalid imported visit."));
++      return;
++    }
++    const auto type = ui::PageTransitionFromInt(static_cast<int32_t>(transition));
++    history::VisitRow row(page,
++        base::Time::FromDeltaSinceWindowsEpoch(base::Microseconds(time)), from,
++        type, 0, ui::PageTransitionCoreTypeIs(type, ui::PAGE_TRANSITION_TYPED), 0);
++    row.visit_id = id;
++    row.visit_duration = base::Microseconds(duration);
++    visit_rows.push_back(std::move(row));
++  }
++  auto* service = HistoryServiceFactory::GetForProfile(
++      Profile::FromBrowserContext(context), ServiceAccessType::EXPLICIT_ACCESS);
++  if (!service) {
++    callback->sendFailure(protocol::Response::ServerError("History service unavailable."));
++    return;
++  }
++  service->ImportHistory(std::move(rows), std::move(visit_rows), base::BindOnce(
++      [](std::unique_ptr<ImportHistoryCallback> callback,
++         history::HistoryImportResult result) {
++        if (!result.success) {
++          callback->sendFailure(protocol::Response::ServerError("History import transaction rejected."));
++          return;
++        }
++        callback->sendSuccess(result.pages, result.visits);
++      }, std::move(callback)));
++}
++
+ void ExtensionsHandler::LoadUnpacked(
+     const protocol::String& path,
+     const std::optional<bool> enable_in_incognito,
+--- a/chrome/browser/devtools/protocol/extensions_handler.h
++++ b/chrome/browser/devtools/protocol/extensions_handler.h
+@@ -23,6 +23,10 @@
+   ~ExtensionsHandler() override;
+ 
+  private:
++  void ImportHistory(
++      std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportPage>> pages,
++      std::unique_ptr<protocol::Array<protocol::Extensions::HistoryImportVisit>> visits,
++      std::unique_ptr<ImportHistoryCallback> callback) override;
+   protocol::DispatchResponse TriggerAction(
+       const protocol::String& extendsion_id,
+       const protocol::String& target_id) override;
+--- a/chrome/browser/headless/test/headless_mode_protocol_browsertest.cc
++++ b/chrome/browser/headless/test/headless_mode_protocol_browsertest.cc
+@@ -545,4 +545,6 @@
+                               FileDownloadSecondTab,
+                               "shared/file-download-second-tab.js")
+ 
++HEADLESS_MODE_PROTOCOL_TEST(TaigaHistoryImport, "extensions/taiga-history-import.js")
++
+ }  // namespace headless
+--- a/components/history/core/browser/BUILD.gn
++++ b/components/history/core/browser/BUILD.gn
+@@ -1,3 +1,5 @@
++import("//testing/test.gni")
++
+ # Copyright 2014 The Chromium Authors
+ # Use of this source code is governed by a BSD-style license that can be
+ # found in the LICENSE file.
+@@ -232,3 +234,34 @@
+     deps += [ "//components/test:history_test_bundle_data" ]
+   }
+ }
++
++
++test("taiga_history_import_tests") {
++  sources = [ "history_backend_unittest.cc" ]
++  deps = [
++    ":browser",
++    "//base",
++    "//base/test:test_support",
++    "//components/favicon/core:database",
++    "//components/favicon_base",
++    "//components/history/core/common",
++    "//components/history/core/test",
++    "//components/prefs:test_support",
++    "//components/search_engines",
++    "//components/search_engines:test_support",
++    "//components/sync",
++    "//components/sync:test_support",
++    "//components/visitedlink/core",
++    "//net:test_support",
++    "//services/network:test_support",
++    "//services/network/public/cpp",
++    "//sql",
++    "//sql:test_support",
++    "//testing/gmock",
++    "//testing/gtest",
++    "//ui/gfx",
++    "//ui/gfx:test_support",
++    "//url",
++    "//base/test:run_all_unittests",
++  ]
++}
+--- a/components/history/core/browser/history_backend.cc
++++ b/components/history/core/browser/history_backend.cc
+@@ -14,9 +14,11 @@
+ #include <ranges>
+ #include <set>
+ #include <string_view>
++#include <tuple>
+ #include <utility>
+ #include <vector>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/containers/flat_map.h"
+ #include "base/containers/flat_set.h"
+@@ -1390,8 +1392,13 @@ void HistoryBackend::InitImpl(
+   // Get the first item in our database.
+   db_->GetStartDate(&first_recorded_time_);
+ 
+-  // Start expiring old stuff.
+-  expirer_.StartExpiringOldStuff(base::Days(kExpireDaysThreshold));
++  // TAIGA keeps local history until explicit user deletion. The default timer
++  // would otherwise silently remove older visits immediately after migration.
++  const base::TimeDelta history_lifetime =
++      base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-browser-control")
++          ? base::TimeDelta::Max()
++          : base::Days(kExpireDaysThreshold);
++  expirer_.StartExpiringOldStuff(history_lifetime);
+ }
+ 
+ void HistoryBackend::CloseAllDatabases() {
+@@ -1618,6 +1625,174 @@ void HistoryBackend::AddPagesWithDetails(const URLRows& urls,
+   ScheduleCommit();
+ }
+ 
++HistoryImportResult HistoryBackend::ImportHistory(URLRows pages,
++                                                  VisitVector visits) {
++  HistoryImportResult result;
++  if (!db_ || pages.size() > 200000 || visits.size() > 1000000) {
++    return result;
++  }
++  std::map<URLID, const URLRow*> source_pages;
++  std::set<GURL> urls;
++  std::map<URLID, std::vector<const VisitRow*>> source_visits;
++  std::set<VisitID> source_visit_ids;
++  for (const auto& page : pages) {
++    if (page.id() <= 0 || !page.url().is_valid() ||
++        !(page.url().SchemeIsHTTPOrHTTPS() || page.url().SchemeIsFile()) ||
++        page.last_visit().is_null() || page.visit_count() < 0 ||
++        page.typed_count() < 0 || !source_pages.emplace(page.id(), &page).second ||
++        !urls.insert(page.url()).second) {
++      return result;
++    }
++  }
++  for (const auto& visit : visits) {
++    if (visit.visit_id <= 0 || !source_pages.contains(visit.url_id) ||
++        visit.visit_time.is_null() || visit.referring_visit < 0 ||
++        visit.visit_duration.is_negative() ||
++        !source_visit_ids.insert(visit.visit_id).second) {
++      return result;
++    }
++    source_visits[visit.url_id].push_back(&visit);
++  }
++  // Preserve any ordinary pending navigation writes before beginning our own
++  // atomic import transaction. Only the owning HistoryBackend can do this.
++  CancelScheduledCommit();
++  if (singleton_transaction_) {
++    const bool committed = singleton_transaction_->Commit();
++    singleton_transaction_.reset();
++    if (!committed) {
++      BeginSingletonTransaction();
++      return result;
++    }
++  }
++  base::ScopedClosureRunner restore_transaction(base::BindOnce(
++      [](HistoryBackend* backend) {
++        if (backend->db_) {
++          backend->BeginSingletonTransaction();
++        }
++      }, base::Unretained(this)));
++  auto transaction = db_->CreateTransaction();
++  if (!transaction->Begin()) {
++    return result;
++  }
++  URLRows changed;
++  VisitVector added;
++  VisitVector missing_referrers;
++  std::map<VisitID, VisitID> mapped_visits;
++  base::Time earliest = first_recorded_time_;
++  using Key = std::tuple<int64_t, int>;
++  for (const auto& page : pages) {
++    URLRow merged;
++    URLID target = db_->GetRowForURL(page.url(), &merged);
++    const bool existing = target != 0;
++    VisitVector old_visits;
++    if (existing && !db_->GetVisitsForURL(target, &old_visits)) {
++      return result;
++    }
++    if (!existing) {
++      merged = page;
++      target = db_->AddURL(merged);
++      if (!target) {
++        return result;
++      }
++      merged.set_id(target);
++    }
++    std::map<Key, std::vector<const VisitRow*>> available;
++    for (const auto& visit : old_visits) {
++      available[{visit.visit_time.ToDeltaSinceWindowsEpoch().InMicroseconds(),
++                 static_cast<int>(visit.transition)}].push_back(&visit);
++    }
++    int new_visits = 0;
++    int new_typed = 0;
++    for (const VisitRow* source : source_visits[page.id()]) {
++      const Key key(source->visit_time.ToDeltaSinceWindowsEpoch().InMicroseconds(),
++                    static_cast<int>(source->transition));
++      auto& matches = available[key];
++      if (!matches.empty()) {
++        const VisitRow& existing_visit = *matches.back();
++        mapped_visits[source->visit_id] = existing_visit.visit_id;
++        if (existing_visit.referring_visit == 0 && source->referring_visit > 0 &&
++            source->referring_visit != source->visit_id) {
++          missing_referrers.push_back(existing_visit);
++          missing_referrers.back().referring_visit = source->referring_visit;
++        }
++        matches.pop_back();
++        continue;
++      }
++      VisitRow visit = *source;
++      visit.url_id = target;
++      visit.visit_id = 0;
++      visit.referring_visit = 0;
++      visit.opener_visit = 0;
++      visit.source = SOURCE_OS_MIGRATION_IMPORTED;
++      if (!db_->AddVisit(&visit)) {
++        return result;
++      }
++      mapped_visits[source->visit_id] = visit.visit_id;
++      added.push_back(visit);
++      // Keep the source link until every source ID has a destination mapping.
++      added.back().referring_visit = source->referring_visit;
++      ++new_visits;
++      if (visit.incremented_omnibox_typed_score) {
++        ++new_typed;
++      }
++      if (earliest.is_null() || visit.visit_time < earliest) {
++        earliest = visit.visit_time;
++      }
++    }
++    const int64_t count = existing ?
++        std::max<int64_t>(page.visit_count(),
++                          int64_t(merged.visit_count()) + new_visits) :
++        std::max<int64_t>(page.visit_count(), new_visits);
++    const int64_t typed = existing ?
++        std::max<int64_t>(page.typed_count(),
++                          int64_t(merged.typed_count()) + new_typed) :
++        std::max<int64_t>(page.typed_count(), new_typed);
++    if (count > std::numeric_limits<int>::max() ||
++        typed > std::numeric_limits<int>::max()) {
++      return result;
++    }
++    if (!existing || page.last_visit() > merged.last_visit()) {
++      merged.set_title(page.title());
++    }
++    merged.set_visit_count(static_cast<int>(count));
++    merged.set_typed_count(static_cast<int>(typed));
++    merged.set_last_visit(std::max(page.last_visit(), merged.last_visit()));
++    merged.set_hidden(existing ? page.hidden() && merged.hidden() : page.hidden());
++    if (!db_->UpdateURLRow(target, merged)) {
++      return result;
++    }
++    changed.push_back(merged);
++  }
++  for (auto& visit : added) {
++    auto mapped = mapped_visits.find(visit.referring_visit);
++    visit.referring_visit = mapped == mapped_visits.end() ? 0 : mapped->second;
++    if (!db_->UpdateVisitRow(visit)) {
++      return result;
++    }
++  }
++  // A later snapshot can restore a parent absent from the first import. Fill
++  // only empty links after all IDs are mapped, retaining every other visit field.
++  for (auto& visit : missing_referrers) {
++    const auto mapped = mapped_visits.find(visit.referring_visit);
++    if (mapped == mapped_visits.end() || mapped->second == visit.visit_id) {
++      continue;
++    }
++    visit.referring_visit = mapped->second;
++    if (!db_->UpdateVisitRow(visit)) {
++      return result;
++    }
++  }
++  if (!transaction->Commit()) {
++    return result;
++  }
++  first_recorded_time_ = earliest;
++  NotifyURLsModified(changed, /*is_from_expiration=*/false);
++  result.success = true;
++  result.pages = static_cast<int>(changed.size());
++  result.visits = static_cast<int>(added.size());
++  return result;
++}
++
+ bool HistoryBackend::IsExpiredVisitTime(const base::Time& time) const {
+   return time < expirer_.GetCurrentExpirationTime();
+ }
+--- a/components/history/core/browser/history_backend.h
++++ b/components/history/core/browser/history_backend.h
+@@ -855,6 +855,8 @@
+   // passed visit type != SOURCE_SYNCED (the sync code manages visits itself).
+   // Each visit will have the visit_source type set.
+   void AddPagesWithDetails(const URLRows& info, VisitSource visit_source);
++
++  HistoryImportResult ImportHistory(URLRows pages, VisitVector visits);
+ 
+ #if defined(UNIT_TEST)
+   HistoryDatabase* db() const { return db_.get(); }
+--- a/components/history/core/browser/history_backend_unittest.cc
++++ b/components/history/core/browser/history_backend_unittest.cc
+@@ -32,6 +32,7 @@
+ #include "base/test/gtest_util.h"
+ #include "base/test/metrics/histogram_tester.h"
+ #include "base/test/mock_callback.h"
++#include "base/test/scoped_command_line.h"
+ #include "base/test/scoped_feature_list.h"
+ #include "base/test/task_environment.h"
+ #include "base/time/time.h"
+@@ -833,6 +834,247 @@ const char16_t InMemoryHistoryBackendTest::kTestSearchTerm2[] = u"orange";
+ #else
+ #define MAYBE_Loaded Loaded
+ #endif  // BUILDFLAG(IS_WIN)
++class TaigaHistoryRetentionTest : public HistoryBackendTest {
++ public:
++  TaigaHistoryRetentionTest() {
++    command_line_.GetProcessCommandLine()->AppendSwitch("taiga-browser-control");
++  }
++
++ private:
++  base::test::ScopedCommandLine command_line_;
++};
++
++TEST_F(TaigaHistoryRetentionTest, OldImportedVisitsSurviveTimerAndColdReopen) {
++  const base::Time time = base::Time::Now() - base::Days(180);
++  URLRow page(GURL("https://old-taiga-history.test/"));
++  page.set_id(100);
++  page.set_title(u"Old history");
++  page.set_visit_count(1);
++  page.set_last_visit(time);
++  VisitRow visit(100, time, 0, ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  visit.visit_id = 10;
++  ASSERT_TRUE(backend_->ImportHistory({page}, {visit}).success);
++  task_environment_.FastForwardBy(base::Hours(1));
++  URLRow actual;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  VisitVector visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  ASSERT_EQ(1u, visits.size());
++  EXPECT_EQ(time, visits[0].visit_time);
++  backend_->Closing();
++  backend_ = nullptr;
++  task_environment_.RunUntilIdle();
++  backend_ = base::MakeRefCounted<TestHistoryBackend>(
++      std::make_unique<HistoryBackendTestDelegate>(this),
++      history_client_.CreateBackendClient(),
++      base::SingleThreadTaskRunner::GetCurrentDefault());
++  backend_->Init(false, TestHistoryDatabaseParamsForPath(test_dir()));
++  task_environment_.FastForwardBy(base::Hours(1));
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  visits.clear();
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  ASSERT_EQ(1u, visits.size());
++  EXPECT_EQ(time, visits[0].visit_time);
++  backend_->DeleteURL(page.url());
++  EXPECT_EQ(0, backend_->db_->GetRowForURL(page.url(), &actual));
++}
++
++TEST_F(HistoryBackendTest, NonTaigaOldImportedVisitsStillExpire) {
++  const base::Time time = base::Time::Now() - base::Days(180);
++  URLRow page(GURL("https://old-chromium-history.test/"));
++  page.set_id(100);
++  page.set_visit_count(1);
++  page.set_last_visit(time);
++  VisitRow visit(100, time, 0, ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  visit.visit_id = 10;
++  ASSERT_TRUE(backend_->ImportHistory({page}, {visit}).success);
++  task_environment_.FastForwardBy(base::Hours(1));
++  URLRow actual;
++  EXPECT_EQ(0, backend_->db_->GetRowForURL(page.url(), &actual));
++}
++
++TEST_F(HistoryBackendTest, TaigaImportPreservesVisitsAndIsIdempotent) {
++  const base::Time time = base::Time::Now() - base::Hours(1);
++  URLRow page(GURL("https://taiga-import.test/"));
++  page.set_id(100);
++  page.set_title(u"Тайга");
++  page.set_visit_count(4);
++  page.set_typed_count(2);
++  page.set_last_visit(time + base::Microseconds(123));
++  VisitRow first(100, time, 0, ui::PAGE_TRANSITION_TYPED, 0, true, 0);
++  first.visit_id = 10;
++  first.visit_duration = base::Microseconds(11);
++  VisitRow second(100, time + base::Microseconds(123), 10,
++                  ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  second.visit_id = 11;
++  second.visit_duration = base::Microseconds(22);
++  auto result = backend_->ImportHistory({page}, {first, second});
++  ASSERT_TRUE(result.success);
++  EXPECT_EQ(2, result.visits);
++  URLRow actual;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  EXPECT_EQ(4, actual.visit_count());
++  EXPECT_EQ(2, actual.typed_count());
++  EXPECT_EQ(page.last_visit(), actual.last_visit());
++  EXPECT_EQ(page.title(), actual.title());
++  VisitVector visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  ASSERT_EQ(2u, visits.size());
++  EXPECT_EQ(time, visits[0].visit_time);
++  EXPECT_EQ(time + base::Microseconds(123), visits[1].visit_time);
++  EXPECT_EQ(visits[0].visit_id, visits[1].referring_visit);
++  EXPECT_EQ(base::Microseconds(22), visits[1].visit_duration);
++  second.visit_duration = base::Seconds(9);
++  result = backend_->ImportHistory({page}, {first, second});
++  ASSERT_TRUE(result.success);
++  EXPECT_EQ(0, result.visits);
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  EXPECT_EQ(2u, visits.size());
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  EXPECT_EQ(4, actual.visit_count());
++}
++
++TEST_F(HistoryBackendTest, TaigaImportRetainsIdenticalVisitMultiplicity) {
++  URLRow page(GURL("https://taiga-duplicate.test/"));
++  page.set_id(100);
++  page.set_last_visit(base::Time::Now() - base::Hours(1));
++  page.set_visit_count(2);
++  VisitRow first(100, page.last_visit(), 0, ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  first.visit_id = 10;
++  VisitRow second = first;
++  second.visit_id = 11;
++  ASSERT_TRUE(backend_->ImportHistory({page}, {first, second}).success);
++  EXPECT_EQ(0, backend_->ImportHistory({page}, {first, second}).visits);
++  VisitRow third = first;
++  third.visit_id = 12;
++  page.set_visit_count(3);
++  EXPECT_EQ(1, backend_->ImportHistory({page}, {first, second, third}).visits);
++  URLRow actual;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  VisitVector visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  EXPECT_EQ(3u, visits.size());
++  EXPECT_EQ(3, actual.visit_count());
++}
++
++TEST_F(HistoryBackendTest, TaigaImportRollsBackAllRowsOnMergeFailure) {
++  const base::Time time = base::Time::Now() - base::Hours(1);
++  URLRow old(GURL("https://taiga-overflow.test/"));
++  old.set_visit_count(std::numeric_limits<int>::max());
++  old.set_last_visit(time);
++  backend_->AddPagesWithDetails({old}, SOURCE_BROWSED);
++  URLRow fresh(GURL("https://taiga-rollback.test/"));
++  fresh.set_id(100);
++  fresh.set_visit_count(1);
++  fresh.set_last_visit(time);
++  old.set_id(101);
++  VisitRow first(100, time, 0, ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  first.visit_id = 10;
++  VisitRow overflow(101, time + base::Seconds(1), 0,
++                    ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  overflow.visit_id = 11;
++  EXPECT_FALSE(backend_->ImportHistory({fresh, old}, {first, overflow}).success);
++  URLRow actual;
++  EXPECT_EQ(0, backend_->db_->GetRowForURL(fresh.url(), &actual));
++  ASSERT_NE(0, backend_->db_->GetRowForURL(old.url(), &actual));
++  EXPECT_EQ(std::numeric_limits<int>::max(), actual.visit_count());
++  VisitVector visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  EXPECT_EQ(1u, visits.size());
++}
++
++TEST_F(HistoryBackendTest, TaigaReimportRepairsAReferrerRestoredLater) {
++  const base::Time time = base::Time::Now() - base::Hours(1);
++  URLRow parent(GURL("https://taiga-later-parent.test/"));
++  parent.set_id(100);
++  parent.set_visit_count(1);
++  parent.set_last_visit(time);
++  URLRow child(GURL("https://taiga-later-child.test/"));
++  child.set_id(101);
++  child.set_visit_count(1);
++  child.set_last_visit(time + base::Microseconds(123));
++  VisitRow parent_visit(100, time, 0, ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  parent_visit.visit_id = 10;
++  VisitRow child_visit(101, child.last_visit(), 10,
++                       ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  child_visit.visit_id = 11;
++  child_visit.visit_duration = base::Microseconds(52);
++  ASSERT_TRUE(backend_->ImportHistory({child}, {child_visit}).success);
++  URLRow actual_child;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(child.url(), &actual_child));
++  VisitVector child_visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual_child.id(), &child_visits));
++  ASSERT_EQ(1u, child_visits.size());
++  const VisitID child_id = child_visits[0].visit_id;
++  EXPECT_EQ(0, child_visits[0].referring_visit);
++  auto result = backend_->ImportHistory({parent, child},
++                                        {parent_visit, child_visit});
++  ASSERT_TRUE(result.success);
++  EXPECT_EQ(1, result.visits);
++  URLRow actual_parent;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(parent.url(), &actual_parent));
++  VisitVector parent_visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual_parent.id(), &parent_visits));
++  ASSERT_EQ(1u, parent_visits.size());
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual_child.id(), &child_visits));
++  ASSERT_EQ(1u, child_visits.size());
++  EXPECT_EQ(child_id, child_visits[0].visit_id);
++  EXPECT_EQ(parent_visits[0].visit_id, child_visits[0].referring_visit);
++  EXPECT_EQ(base::Microseconds(52), child_visits[0].visit_duration);
++  EXPECT_EQ(child.last_visit(), child_visits[0].visit_time);
++  EXPECT_EQ(0, backend_->ImportHistory({parent, child},
++                                      {parent_visit, child_visit}).visits);
++}
++
++TEST_F(HistoryBackendTest, TaigaReimportPreservesAnExistingNonzeroReferrer) {
++  const base::Time time = base::Time::Now() - base::Hours(1);
++  URLRow page(GURL("https://taiga-keep-referrer.test/"));
++  page.set_id(100);
++  page.set_visit_count(3);
++  page.set_last_visit(time + base::Microseconds(3));
++  VisitRow first(100, time, 0, ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  first.visit_id = 10;
++  VisitRow other(100, time + base::Microseconds(1), 0,
++                 ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  other.visit_id = 11;
++  VisitRow child(100, time + base::Microseconds(3), 10,
++                 ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  child.visit_id = 12;
++  ASSERT_TRUE(backend_->ImportHistory({page}, {first, other, child}).success);
++  URLRow actual;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  VisitVector visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  ASSERT_EQ(3u, visits.size());
++  const VisitID original_referrer = visits[2].referring_visit;
++  ASSERT_NE(0, original_referrer);
++  child.referring_visit = 11;
++  EXPECT_EQ(0, backend_->ImportHistory({page}, {first, other, child}).visits);
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  ASSERT_EQ(3u, visits.size());
++  EXPECT_EQ(original_referrer, visits[2].referring_visit);
++}
++
++TEST_F(HistoryBackendTest, TaigaReimportKeepsMissingAndSelfReferrersUnset) {
++  URLRow page(GURL("https://taiga-unresolved-referrer.test/"));
++  page.set_id(100);
++  page.set_visit_count(1);
++  page.set_last_visit(base::Time::Now() - base::Hours(1));
++  VisitRow visit(100, page.last_visit(), 999,
++                 ui::PAGE_TRANSITION_LINK, 0, false, 0);
++  visit.visit_id = 10;
++  ASSERT_TRUE(backend_->ImportHistory({page}, {visit}).success);
++  EXPECT_EQ(0, backend_->ImportHistory({page}, {visit}).visits);
++  visit.referring_visit = visit.visit_id;
++  EXPECT_EQ(0, backend_->ImportHistory({page}, {visit}).visits);
++  URLRow actual;
++  ASSERT_NE(0, backend_->db_->GetRowForURL(page.url(), &actual));
++  VisitVector visits;
++  ASSERT_TRUE(backend_->db_->GetVisitsForURL(actual.id(), &visits));
++  ASSERT_EQ(1u, visits.size());
++  EXPECT_EQ(0, visits[0].referring_visit);
++}
++
+ TEST_F(HistoryBackendTest, MAYBE_Loaded) {
+   ASSERT_TRUE(backend_.get());
+   ASSERT_TRUE(loaded_);
+--- a/components/history/core/browser/history_service.cc
++++ b/components/history/core/browser/history_service.cc
+@@ -915,6 +915,34 @@
+                               history_backend_, info, visit_source));
+ }
+ 
++void HistoryService::ImportHistory(
++    URLRows pages, VisitVector visits,
++    base::OnceCallback<void(HistoryImportResult)> callback) {
++  DCHECK(backend_runner_);
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  std::vector<GURL> urls;
++  for (const auto& page : pages) {
++    if (!CanAddURL(page.url())) {
++      std::move(callback).Run(HistoryImportResult());
++      return;
++    }
++    urls.push_back(page.url());
++  }
++  GetBackendTaskRunner()->PostTaskAndReplyWithResult(
++      FROM_HERE,
++      base::BindOnce(&HistoryBackend::ImportHistory, history_backend_,
++                     std::move(pages), std::move(visits)),
++      base::BindOnce(
++          [](base::WeakPtr<HistoryService> service, std::vector<GURL> urls,
++             base::OnceCallback<void(HistoryImportResult)> callback,
++             HistoryImportResult result) {
++            if (result.success && service && service->visit_delegate_) {
++              service->visit_delegate_->AddURLs(urls);
++            }
++            std::move(callback).Run(result);
++          }, weak_ptr_factory_.GetWeakPtr(), std::move(urls), std::move(callback)));
++}
++
+ base::CancelableTaskTracker::TaskId HistoryService::GetFavicon(
+     const GURL& icon_url,
+     favicon_base::IconType icon_type,
+--- a/components/history/core/browser/history_service.h
++++ b/components/history/core/browser/history_service.h
+@@ -821,6 +821,12 @@
+   // The same as AddPageWithDetails() but takes a vector.
+   void AddPagesWithDetails(const URLRows& info, VisitSource visit_source);
+ 
++  // Imports source URL rows and individual visits using exact source times.
++  // Source IDs are local to this payload; existing destination data is retained.
++  // Callback success is sent only after the import transaction commits.
++  void ImportHistory(URLRows pages, VisitVector visits,
++                     base::OnceCallback<void(HistoryImportResult)> callback);
++
+   base::SafeRef<HistoryService> AsSafeRef();
+ 
+   base::WeakPtr<HistoryService> AsWeakPtr();
+--- a/components/history/core/browser/history_types.h
++++ b/components/history/core/browser/history_types.h
+@@ -198,6 +198,13 @@
+ 
+ // We pass around vectors of visits a lot
+ using VisitVector = std::vector<VisitRow>;
++
++// Result of a TAIGA import performed atomically by the owning HistoryBackend.
++struct HistoryImportResult {
++  bool success = false;
++  int pages = 0;
++  int visits = 0;
++};
+ 
+ // The basic information associated with a visit (timestamp, type of visit),
+ // used by HistoryBackend::AddVisits() to create new visits for a URL.
+--- a/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
++++ b/third_party/blink/public/devtools_protocol/domains/Extensions.pdl
+@@ -97,3 +97,34 @@
+       StorageArea storageArea
+       # Values to set.
+       object values
++
++  # TAIGA-only local migration payload. IDs and Windows-epoch microseconds are
++  # decimal strings to retain all 64 bits through JSON/JavaScript transports.
++  type HistoryImportPage extends object
++    properties
++      string id
++      string url
++      string title
++      integer visitCount
++      integer typedCount
++      string lastVisit
++      boolean hidden
++
++  type HistoryImportVisit extends object
++    properties
++      string id
++      string pageId
++      string time
++      string fromVisit
++      string transition
++      string duration
++
++  # Available only to trusted TAIGA control and scoped to its exact tab profile.
++  # Atomically retains source visits/times and merges with existing history.
++  command importHistory
++    parameters
++      array of HistoryImportPage pages
++      array of HistoryImportVisit visits
++    returns
++      integer pages
++      integer visits
+--- /dev/null
++++ b/chrome/browser/headless/test/data/protocol/extensions/taiga-history-import.js
+@@ -0,0 +1,35 @@
++// Copyright 2026 The Chromium Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++// META: --taiga-browser-control
++
++(async function(testRunner) {
++  const {session, dp} = await testRunner.startBlank(
++      'TAIGA imports history without navigating and rejects private contexts.');
++  const pages = [{id: '100', url: 'https://taiga-history.test/', title: 'TAIGA',
++    visitCount: 4, typedCount: 2, lastVisit: '13438569600000123', hidden: false}];
++  const visits = [
++    {id: '10', pageId: '100', time: '13438569600000120', fromVisit: '0',
++      transition: '1', duration: '11'},
++    {id: '11', pageId: '100', time: '13438569600000123', fromVisit: '10',
++      transition: '0', duration: '22'}];
++  const first = await dp.Extensions.importHistory({pages, visits});
++  testRunner.log(first.result, 'First import:');
++  visits[1].duration = '9999999';
++  const repeated = await dp.Extensions.importHistory({pages, visits});
++  testRunner.log(repeated.result, 'Repeated import:');
++  const malformed = await dp.Extensions.importHistory({
++    pages: [{...pages[0], lastVisit: 'not-a-decimal-time'}], visits});
++  testRunner.log(malformed.error?.code === -32602, 'Invalid time rejected:');
++  testRunner.log(await session.evaluate('location.href === "about:blank"'),
++      'Page did not navigate:');
++  const bp = testRunner.browserP();
++  const {result: {browserContextId}} = await bp.Target.createBrowserContext();
++  const {result: {targetId}} = await bp.Target.createTarget({url: 'about:blank', browserContextId});
++  const {result: {sessionId}} = await bp.Target.attachToTarget({targetId, flatten: true});
++  const isolated = session.createChild(sessionId);
++  const rejected = await isolated.protocol.Extensions.importHistory({pages, visits});
++  testRunner.log(!!rejected.error, 'Private context rejected:');
++  await bp.Target.disposeBrowserContext({browserContextId});
++  testRunner.completeTest();
++});
+--- /dev/null
++++ b/chrome/browser/headless/test/data/protocol/extensions/taiga-history-import-expected.txt
+@@ -0,0 +1,12 @@
++TAIGA imports history without navigating and rejects private contexts.
++First import: {
++    pages : 1
++    visits : 2
++}
++Repeated import: {
++    pages : 1
++    visits : 0
++}
++Invalid time rejected: true
++Page did not navigate: true
++Private context rejected: true

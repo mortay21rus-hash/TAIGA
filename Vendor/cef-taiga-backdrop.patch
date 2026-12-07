@@ -1,0 +1,173 @@
+--- a/libcef/browser/devtools/devtools_controller.h
++++ b/libcef/browser/devtools/devtools_controller.h
+@@ -17,6 +17,10 @@
+ 
+ namespace content {
+ class WebContents;
++}
++
++namespace viz {
++class CopyOutputResult;
+ }
+ 
+ class CefDevToolsController : public content::DevToolsAgentHostClient {
+@@ -67,6 +71,11 @@
+   void DispatchProtocolMessage(content::DevToolsAgentHost* agent_host,
+                                base::span<const uint8_t> message) override;
+ 
++  void CaptureBackdrop(int message_id);
++  void OnBackdropCaptured(int message_id,
++                          std::unique_ptr<viz::CopyOutputResult> result);
++  void SendBackdropResult(int message_id, std::string encoded);
++
+   bool EnsureAgentHost();
+   content::DevToolsAgentHost* AgentHostForMethod(const std::string& method);
+ 
+--- a/libcef/browser/devtools/devtools_controller.cc
++++ b/libcef/browser/devtools/devtools_controller.cc
+@@ -4,12 +4,39 @@
+ 
+ #include "cef/libcef/browser/devtools/devtools_controller.h"
+ 
++#include <algorithm>
++
++#include "base/base64.h"
+ #include "base/command_line.h"
++#include "base/functional/bind.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
++#include "base/task/single_thread_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
+ #include "cef/libcef/browser/devtools/devtools_util.h"
+ #include "cef/libcef/browser/thread_util.h"
++#include "components/viz/common/frame_sinks/copy_output_request.h"
++#include "components/viz/common/frame_sinks/copy_output_result.h"
++#include "components/viz/common/surfaces/surface_id.h"
++#include "components/viz/host/host_frame_sink_manager.h"
++#include "content/browser/compositor/surface_utils.h"
++#include "content/browser/renderer_host/render_widget_host_view_base.h"
+ #include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/gfx/codec/jpeg_codec.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace {
++
++constexpr int kBackdropMaxPixels = 1024;
++
++std::string EncodeBackdrop(const SkBitmap& bitmap) {
++  auto jpeg = gfx::JPEGCodec::Encode(bitmap, /*quality=*/30);
++  return jpeg ? base::Base64Encode(*jpeg) : std::string();
++}
++
++}  // namespace
+ 
+ CefDevToolsController::CefDevToolsController(
+     content::WebContents* inspected_contents)
+@@ -66,6 +93,13 @@
+     next_message_id_ = message_id + 1;
+   }
+ 
++  if (method == "TAIGA.captureBackdrop" &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-small-backdrop")) {
++    CaptureBackdrop(message_id);
++    return message_id;
++  }
++
+   base::DictValue message;
+   message.Set("id", message_id);
+   message.Set("method", method);
+@@ -85,6 +119,91 @@
+   host->DispatchProtocolMessage(
+       this, base::as_bytes(base::span(protocol_message)));
+   return message_id;
++}
++
++void CefDevToolsController::CaptureBackdrop(int message_id) {
++  CEF_REQUIRE_UIT();
++  auto* view = static_cast<content::RenderWidgetHostViewBase*>(
++      inspected_contents_->GetRenderWidgetHostView());
++  if (!view ||
++      inspected_contents_->GetVisibility() != content::Visibility::VISIBLE) {
++    SendBackdropResult(message_id, {});
++    return;
++  }
++  const gfx::Size pixels = gfx::ScaleToCeiledSize(
++      view->GetViewBounds().size(), view->GetDeviceScaleFactor());
++  const viz::SurfaceId surface_id = view->GetCurrentSurfaceId();
++  auto* manager = content::GetHostFrameSinkManager();
++  if (pixels.IsEmpty() || !surface_id.is_valid() || !manager) {
++    SendBackdropResult(message_id, {});
++    return;
++  }
++  const float scale = std::min(
++      1.0f, static_cast<float>(kBackdropMaxPixels) /
++                std::max(pixels.width(), pixels.height()));
++  const gfx::Size output_size = gfx::ScaleToRoundedSize(pixels, scale);
++  if (output_size.IsEmpty()) {
++    SendBackdropResult(message_id, {});
++    return;
++  }
++  // Target the existing surface directly. A non-exact copy can wait for the
++  // next frame submission even while the visible page is being scrolled.
++  auto request = std::make_unique<viz::CopyOutputRequest>(
++      viz::CopyOutputRequest::ResultFormat::RGBA,
++      viz::CopyOutputRequest::ResultDestination::kSystemMemory,
++      base::BindOnce(&CefDevToolsController::OnBackdropCaptured, GetWeakPtr(),
++                     message_id));
++  request->set_result_task_runner(
++      base::SingleThreadTaskRunner::GetCurrentDefault());
++  request->set_area(gfx::Rect(pixels));
++  request->set_result_selection(gfx::Rect(output_size));
++  request->SetScaleRatio(gfx::Vector2d(pixels.width(), pixels.height()),
++                         gfx::Vector2d(output_size.width(), output_size.height()));
++  manager->RequestCopyOfOutput(surface_id, std::move(request),
++                               /*capture_exact_surface_id=*/true,
++                               base::Milliseconds(250));
++}
++
++void CefDevToolsController::OnBackdropCaptured(
++    int message_id,
++    std::unique_ptr<viz::CopyOutputResult> result) {
++  CEF_REQUIRE_UIT();
++  if (result->IsEmpty()) {
++    SendBackdropResult(message_id, {});
++    return;
++  }
++  auto copied = result->ScopedAccessSkBitmap().GetOutScopedBitmapAndMetadata();
++  if (!copied || copied->bitmap.drawsNothing() ||
++      copied->bitmap.width() > kBackdropMaxPixels ||
++      copied->bitmap.height() > kBackdropMaxPixels) {
++    SendBackdropResult(message_id, {});
++    return;
++  }
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(&EncodeBackdrop, copied->bitmap),
++      base::BindOnce(&CefDevToolsController::SendBackdropResult, GetWeakPtr(),
++                     message_id));
++}
++
++void CefDevToolsController::SendBackdropResult(int message_id,
++                                               std::string encoded) {
++  CEF_REQUIRE_UIT();
++  base::DictValue message;
++  message.Set("id", message_id);
++  base::DictValue result;
++  if (encoded.empty()) {
++    result.Set("code", -32000);
++    result.Set("message", "Backdrop surface unavailable");
++    message.Set("error", std::move(result));
++  } else {
++    result.Set("data", std::move(encoded));
++    message.Set("result", std::move(result));
++  }
++  std::string wire;
++  if (base::JSONWriter::Write(message, &wire)) {
++    DispatchProtocolMessage(nullptr, base::as_bytes(base::span(wire)));
++  }
+ }
+ 
+ void CefDevToolsController::AgentHostClosed(

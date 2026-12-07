@@ -1,0 +1,55 @@
+diff --git a/components/viz/service/display_embedder/skia_output_device_buffer_queue.cc b/components/viz/service/display_embedder/skia_output_device_buffer_queue.cc
+index 94cb1257ddf..43d8d3fb4cf 100644
+--- a/components/viz/service/display_embedder/skia_output_device_buffer_queue.cc
++++ b/components/viz/service/display_embedder/skia_output_device_buffer_queue.cc
+@@ -307,6 +307,38 @@ void SkiaOutputDeviceBufferQueue::ScheduleOverlays(
+   }
+ }
+ 
++void SkiaOutputDeviceBufferQueue::DiscardBackbuffer() {
++#if BUILDFLAG(IS_MAC)
++  if (!features::ShouldDiscardVizBufferQueueOnVisibilityChange()) {
++    return;
++  }
++
++  // BufferQueue retires the hidden root buffers. The display's reference to
++  // its last root overlay would otherwise outlive that queue until another
++  // swap. References for earlier swaps stay with their completion callbacks.
++  std::erase_if(committed_overlay_mailboxes_, [this](const gpu::Mailbox& mailbox) {
++    auto overlay = overlays_.find(mailbox);
++    CHECK(overlay != overlays_.end());
++    if (!overlay->IsRootRenderPass()) {
++      return false;
++    }
++    overlay->Unref();
++    return true;
++  });
++
++  const bool context_current = context_state_->MakeCurrent(nullptr);
++  std::erase_if(overlays_, [context_current](const OverlayData& overlay) {
++    if (!overlay.IsRootRenderPass() || !overlay.unique()) {
++      return false;
++    }
++    if (!context_current) {
++      overlay.OnContextLost();
++    }
++    return true;
++  });
++#endif
++}
++
+ void SkiaOutputDeviceBufferQueue::Present(
+     const std::optional<gfx::Rect>& update_rect,
+     BufferPresentedCallback feedback,
+diff --git a/components/viz/service/display_embedder/skia_output_device_buffer_queue.h b/components/viz/service/display_embedder/skia_output_device_buffer_queue.h
+index e20f02c28f5..b36c0b71db1 100644
+--- a/components/viz/service/display_embedder/skia_output_device_buffer_queue.h
++++ b/components/viz/service/display_embedder/skia_output_device_buffer_queue.h
+@@ -58,6 +58,7 @@ class VIZ_SERVICE_EXPORT SkiaOutputDeviceBufferQueue : public SkiaOutputDevice {
+   void EndPaint() override;
+ 
+   void ScheduleOverlays(SkiaOutputSurface::OverlayList overlays) override;
++  void DiscardBackbuffer() override;
+ 
+   // SkiaOutputDevice override
+   void SetVSyncDisplayID(int64_t display_id, bool force_update) override;

@@ -1,0 +1,33 @@
+diff --git a/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc b/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc
+index 6ff5dd326e..ab3a23c4ef 100644
+--- a/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc
++++ b/chrome/browser/component_updater/optimization_guide_on_device_model_installer.cc
+@@ -16,6 +16,7 @@
+ 
+ #include "base/byte_size.h"
+ #include "base/callback_list.h"
++#include "base/command_line.h"
+ #include "base/containers/span.h"
+ #include "base/feature_list.h"
+ #include "base/files/file_path.h"
+@@ -36,6 +37,7 @@
+ #include "base/version.h"
+ #include "build/branding_buildflags.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/common/chrome_switches.h"
+ #include "components/component_updater/component_installer.h"
+ #include "components/component_updater/component_updater_paths.h"
+ #include "components/component_updater/component_updater_service.h"
+@@ -451,7 +453,11 @@ class ManifestAssetManagerDelegateImpl final
+ 
+  private:
+   void MaybeRegisterManifestComponent() {
+-    if (manifest_registered_) {
++    // Registration queues an on-demand fetch even when periodic component
++    // updates are disabled. Honor the browser's switch before queuing it.
++    if (manifest_registered_ ||
++        base::CommandLine::ForCurrentProcess()->HasSwitch(
++            switches::kDisableComponentUpdate)) {
+       return;
+     }
+     manifest_registered_ = true;

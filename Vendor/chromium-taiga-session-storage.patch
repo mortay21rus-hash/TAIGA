@@ -1,0 +1,57 @@
+diff --git a/chrome/browser/ui/navigator/browser_navigator.cc b/chrome/browser/ui/navigator/browser_navigator.cc
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -522,6 +522,7 @@
+ 
+   WebContents::CreateParams create_params(
+       params.browser->GetProfile(), initial_site_instance_for_new_contents);
++  content::SessionStorageNamespaceHandleMap taiga_session_namespaces;
+   create_params.main_frame_name = params.frame_name;
+   if (params.opener) {
+     create_params.opener_id = params.opener->GetGlobalId();
+@@ -544,6 +545,15 @@
+       create_params.initially_hidden = true;
+     }
+   }
++  if (!params.opener && !params.opened_by_another_window) {
++    auto session_namespace = cef::GetTAIGASessionStorageNamespace(
++        params.browser->cef_delegate(), params.browser->GetProfile());
++    if (session_namespace) {
++      taiga_session_namespaces =
++          content::CreateMapWithDefaultSessionStorageNamespace(
++              params.browser->GetProfile(), std::move(session_namespace));
++    }
++  }
+ #endif
+ 
+ #if defined(USE_AURA)
+@@ -553,8 +563,9 @@
+   }
+ #endif
+ 
+-  std::unique_ptr<WebContents> target_contents =
+-      WebContents::Create(create_params);
++  std::unique_ptr<WebContents> target_contents = taiga_session_namespaces.empty()
++      ? WebContents::Create(create_params)
++      : WebContents::CreateWithSessionStorage(create_params, taiga_session_namespaces);
+ 
+   params.browser->GetFeatures().OnWebContentsCreated(params.browser,
+                                                      target_contents.get());
+diff --git a/chrome/browser/profiles/profile_impl.cc b/chrome/browser/profiles/profile_impl.cc
+--- a/chrome/browser/profiles/profile_impl.cc
++++ b/chrome/browser/profiles/profile_impl.cc
+@@ -1308,6 +1308,14 @@
+   // browser process.
+   return false;
+ #else
++  // The embedder restores its durable namespace bindings after this early
++  // profile initialization. Chrome's default startup preference must not clear
++  // their disk state before the first request context has been registered.
++  if (IsRegularProfile() &&
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-session-storage-restore")) {
++    return false;
++  }
+   if (!base::FeatureList::IsEnabled(
+           features::kClearSessionStorageDiskStateOnStartup)) {
+     return false;

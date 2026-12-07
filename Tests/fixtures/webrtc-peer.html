@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>TAIGA WebRTC peer</title>
+<button type="button">Start synthetic audio</button>
+<audio autoplay muted></audio>
+<script>
+const options = new URLSearchParams(location.search);
+const turnPort = Number(options.get('turn'));
+const peer = new RTCPeerConnection(turnPort ? {
+  iceTransportPolicy: 'relay',
+  iceServers: [{urls: 'turn:127.0.0.1:' + turnPort, username: 'taiga-test', credential: 'local-test'}],
+} : {iceServers: []});
+const caller = options.has('caller');
+const playback = document.querySelector('audio');
+const tracks = [];
+let audio, oscillator, analyser, channel, echo = false;
+const errors = [];
+const candidates = [];
+const pendingCandidates = [];
+peer.onicecandidate = ({candidate}) => {
+  if (!candidate) return;
+  pendingCandidates.push(candidate.toJSON());
+  if (candidate.candidate) candidates.push({type: candidate.type, protocol: candidate.protocol,
+    mdns: candidate.candidate.includes('.local ')});
+};
+
+peer.ontrack = ({track}) => {
+  tracks.push(track);
+  if (track.kind !== 'audio') return;
+  const stream = new MediaStream([track]);
+  playback.srcObject = stream;
+  playback.play().catch(error => errors.push(error.name));
+  const source = audio.createMediaStreamSource(stream);
+  analyser = audio.createAnalyser();
+  const silent = audio.createGain();
+  silent.gain.value = 0;
+  source.connect(analyser).connect(silent).connect(audio.destination);
+};
+peer.ondatachannel = ({channel: remote}) => {
+  channel = remote;
+  channel.onmessage = ({data}) => channel.send(data);
+};
+
+async function start() {
+  audio = new AudioContext();
+  const destination = audio.createMediaStreamDestination();
+  oscillator = audio.createOscillator();
+  const gain = audio.createGain();
+  gain.gain.value = 0.08;
+  oscillator.frequency.value = caller ? 440 : 660;
+  oscillator.connect(gain).connect(destination);
+  oscillator.start();
+  await audio.resume();
+  const [track] = destination.stream.getTracks();
+  tracks.push(track);
+  peer.addTrack(track, destination.stream);
+  if (caller) {
+    channel = peer.createDataChannel('owned-peer');
+    channel.onmessage = ({data}) => { echo = data === 'taiga-check'; };
+  }
+  return true;
+}
+let started;
+document.querySelector('button').onclick = () => {
+  started ||= start();
+  started.catch(error => errors.push(error.name));
+};
+
+async function localDescription(description) {
+  await peer.setLocalDescription(description);
+  return {type: description.type, sdp: description.sdp};
+}
+
+async function status() {
+  const stats = await peer.getStats();
+  const reports = [...stats.values()];
+  const transport = reports.find(report => report.type === 'transport' && report.selectedCandidatePairId);
+  const pair = transport ? stats.get(transport.selectedCandidatePairId) :
+    reports.find(report => report.type === 'candidate-pair' && report.nominated && report.state === 'succeeded');
+  const inbound = reports.find(report => report.type === 'inbound-rtp' && report.kind === 'audio');
+  const codec = stats.get(inbound?.codecId);
+  const candidate = stats.get(pair?.localCandidateId);
+  const remoteCandidate = stats.get(pair?.remoteCandidateId);
+  const samples = new Float32Array(analyser?.fftSize || 0);
+  analyser?.getFloatTimeDomainData(samples);
+  const rms = samples.length ? Math.sqrt(samples.reduce((sum, value) => sum + value * value, 0) / samples.length) : 0;
+  return {
+    connection: peer.connectionState, ice: peer.iceConnectionState, gathering: peer.iceGatheringState,
+    audioState: audio?.state, candidates,
+    channel: channel?.readyState, echo, errors: errors.slice(),
+    bytes: inbound?.bytesReceived || 0, packets: inbound?.packetsReceived || 0,
+    samples: inbound?.totalSamplesReceived ?? Math.round((inbound?.totalSamplesDuration || 0) * (codec?.clockRate || 0)),
+    energy: inbound?.totalAudioEnergy || 0, codec: codec?.mimeType,
+    rms, route: pair ? {local: candidate?.candidateType, remote: remoteCandidate?.candidateType,
+      protocol: candidate?.protocol} : null,
+  };
+}
+
+window.taigaPeer = {
+  start,
+  async offer() { return localDescription(await peer.createOffer()); },
+  async answer(offer) {
+    await started;
+    await peer.setRemoteDescription(offer);
+    return localDescription(await peer.createAnswer());
+  },
+  async accept(answer) { await peer.setRemoteDescription(answer); return true; },
+  takeCandidates() { return pendingCandidates.splice(0); },
+  async addCandidates(batch) {
+    for (const candidate of batch) await peer.addIceCandidate(candidate);
+    return true;
+  },
+  ping() { echo = false; channel.send('taiga-check'); return true; },
+  status,
+  async stop() {
+    channel?.close();
+    peer.close();
+    oscillator?.stop();
+    playback.pause();
+    playback.srcObject = null;
+    playback.remove();
+    for (const track of tracks) track.stop();
+    if (audio && audio.state !== 'closed') await audio.close();
+    return peer.connectionState === 'closed' && tracks.every(track => track.readyState === 'ended');
+  },
+};
+</script>

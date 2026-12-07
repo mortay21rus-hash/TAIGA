@@ -1,0 +1,17 @@
+--- a/services/audio/input_controller.cc
++++ b/services/audio/input_controller.cc
+@@ -511,8 +511,13 @@
+     return nullptr;
+   }
+ 
++  // Synthetic input has no physical device. Its processing format comes
++  // from the configured stream parameters.
+   const media::AudioParameters device_params =
+-      AudioManagerPowerUser(audio_manager).GetInputStreamParameters(device_id);
++      params.format() == media::AudioParameters::AUDIO_FAKE
++          ? params
++          : AudioManagerPowerUser(audio_manager).GetInputStreamParameters(
++                device_id);
+ 
+   // Create the InputController object and ensure that it runs on
+   // the audio-manager thread.

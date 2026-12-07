@@ -1,0 +1,35 @@
+import Foundation
+@main struct ShortcutTests {
+ static func main() {
+  func check(_ value: @autoclosure () -> Bool, _ name: String) { precondition(value(), name); print("PASS \(name)") }
+  check(BrowserShortcut.resolve(key: 221, modifiers: [.command, .shift]) != nil, "Cmd-Shift-right-bracket selects the next native tab")
+  check(BrowserShortcut.resolve(key: 219, modifiers: [.command, .shift]) != nil, "Cmd-Shift-left-bracket selects the previous native tab")
+  check(BrowserShortcut.resolve(key: 9, modifiers: .control) != nil, "Ctrl-Tab selects the next native tab")
+  check(BrowserShortcut.resolve(key: 9, modifiers: [.control, .shift]) != nil, "Ctrl-Shift-Tab selects the previous native tab")
+  check(BrowserShortcut.keyCode("}") == 221 && BrowserShortcut.keyCode("[") == 219 && BrowserShortcut.keyCode("\t") == 9 && BrowserShortcut.keyCode("\u{19}") == 9, "native keyboard path maps shifted brackets and Tab consistently with Chromium")
+  check(BrowserShortcut.resolve(key: 9, modifiers: []) == nil && BrowserShortcut.resolve(key: 221, modifiers: .command) == nil, "ordinary Tab and browser history chords remain available to their normal responders")
+  check(BrowserShortcut.resolve(key: 70, modifiers: .command) == .find, "Cmd-F opens find")
+  check(BrowserShortcut.keyCode("o") == 79 && BrowserShortcut.resolve(key: 79, modifiers: .command) != nil, "Cmd-O uses the native TAIGA file picker from both keyboard paths")
+  check(BrowserShortcut.keyCode("i") == 73 && BrowserShortcut.resolve(key: 73, modifiers: [.command, .option]) != nil, "Cmd-Option-I reaches developer tools from native and Chromium focus")
+  check(BrowserShortcut.keyCode("p") == 80 && BrowserShortcut.resolve(key: 80, modifiers: .command) == .printPage, "Cmd-P uses the same focus-aware printing path from every browser surface")
+  check(BrowserShortcut.resolve(key: 70, modifiers: [.command, .control]) == .fullscreen, "Ctrl-Cmd-F toggles the native browser fullscreen")
+  check(BrowserShortcut.resolve(key: 70, modifiers: [.command, .shift]) == nil, "modified find chord is not swallowed as plain Cmd-F")
+  check(BrowserShortcut.resolve(key: 84, modifiers: [.command, .shift]) == .reopen, "Cmd-Shift-T restores the last closed tab")
+  check(BrowserShortcut.resolve(key: 78, modifiers: [.command, .shift]) == .privateWindow, "Cmd-Shift-N opens a private window")
+  check(BrowserShortcut.resolve(key: 69, modifiers: [.command, .shift]) == .textEditor, "Cmd-Shift-E edits focused text")
+  check(BrowserShortcut.resolve(key: 76, modifiers: [.command, .option]) == nil, "option-modified address chord remains available to native menus")
+  check(BrowserShortcut.resolve(key: 187, modifiers: [.command, .shift]) == .zoomIn, "Cmd-plus supports the keyboard Shift needed to type plus")
+  check(BrowserShortcut.resolve(key: 187, modifiers: .command) == .zoomIn, "Cmd-equals also increases website zoom")
+  check(BrowserShortcut.resolve(key: 48, modifiers: .command) == .zoomReset, "Cmd-zero resets website zoom")
+  check(BrowserShortcut.resolve(key: 187, modifiers: [.command, .option]) == nil, "accessibility/system modified zoom shortcuts are preserved")
+  check(BrowserShortcut.resolve(key: 66, modifiers: [.command, .option]) == .bookmarks, "Cmd-Option-B opens TAIGA’s native bookmark manager")
+  check(BrowserShortcut.resolve(key: 66, modifiers: .command) == nil, "Cmd-B remains available to website rich-text editors")
+  check(BrowserShortcut.resolve(key: 90, modifiers: .command) == nil, "native text undo remains in the responder chain")
+  check(BrowserShortcut.resolve(key: 49, modifiers: .command) == .selectTab(0) && BrowserShortcut.resolve(key: 57, modifiers: .command) == .selectTab(8), "Cmd-1 through Cmd-9 select visible browser tabs")
+  check(BrowserShortcut.resolve(key: 49, modifiers: [.command, .option]) == .selectGroup(0) && BrowserShortcut.resolve(key: 57, modifiers: [.command, .option]) == .selectGroup(8), "Cmd-Option-1 through 9 select groups")
+  check(BrowserShortcut.resolve(key: 82, modifiers: [.command, .shift]) == .hardReload && BrowserShortcut.resolve(key: 82, modifiers: [.command, .control]) == .reader, "hard reload and reader use separate familiar shortcuts")
+  check(BrowserShortcut.resolve(key: 71, modifiers: .command) == .findNext && BrowserShortcut.resolve(key: 71, modifiers: [.command, .shift]) == .findPrevious, "Cmd-G and Cmd-Shift-G advance page search")
+  check(BrowserShortcut.resolve(key: 8, modifiers: [.command, .shift]) == .clearBrowsingData && BrowserShortcut.keyCode("\u{7f}") == 8, "clear-data shortcut maps both keyboard paths")
+  check(BrowserShortcut.keyCode("\u{f703}") == 39 && BrowserShortcut.resolve(key: 39, modifiers: [.command, .option]) == .nextTab, "Cmd-Option-arrows move between tabs")
+ }
+}

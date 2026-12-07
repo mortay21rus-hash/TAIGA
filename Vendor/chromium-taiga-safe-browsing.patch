@@ -1,0 +1,144 @@
+--- a/chrome/browser/safe_browsing/BUILD.gn
++++ b/chrome/browser/safe_browsing/BUILD.gn
+@@ -412,6 +412,7 @@
+       "//components/variations/service",
+       "//components/version_info",
+       "//content/public/browser",
++      "//google_apis",
+       "//services/preferences/public/mojom",
+     ]
+ 
+@@ -1497,3 +1498,20 @@
+     ]
+   }
+ }
++
++# Offline regression for TAIGA's protocol policy; excluded from shipping targets.
++executable("taiga_safe_browsing_config_test") {
++  testonly = true
++  sources = [
++    "chrome_sb_protocol_config_provider.cc",
++    "taiga_protocol_config_test.cc",
++  ]
++  deps = [
++    "//base",
++    "//build:branding_buildflags",
++    "//chrome/common:non_code_constants",
++    "//components/safe_browsing/core/browser/db:sb_protocol_config",
++    "//components/safe_browsing/core/browser/db:sb_protocol_manager_util",
++    "//google_apis",
++  ]
++}
+--- a/chrome/browser/safe_browsing/chrome_sb_protocol_config_provider.cc
++++ b/chrome/browser/safe_browsing/chrome_sb_protocol_config_provider.cc
+@@ -10,6 +10,7 @@
+ #include "build/branding_buildflags.h"
+ #include "chrome/common/chrome_switches.h"
+ #include "components/safe_browsing/core/browser/db/sb_protocol_config.h"
++#include "google_apis/google_api_keys.h"
+ 
+ #if BUILDFLAG(IS_WIN)
+ #include "chrome/install_static/install_util.h"
+@@ -43,9 +44,16 @@
+ 
+ SBProtocolConfig GetSBProtocolConfig() {
+   base::CommandLine* cmdline = base::CommandLine::ForCurrentProcess();
+-  return ::safe_browsing::GetSBProtocolConfig(
+-      GetProtocolConfigClientName(),
+-      cmdline->HasSwitch(::switches::kDisableBackgroundNetworking));
++  bool disable_updates =
++      cmdline->HasSwitch(::switches::kDisableBackgroundNetworking);
++  if (cmdline->HasSwitch("taiga-safe-browsing-updates")) {
++    // Database updates are protection, independent of browser telemetry.
++    // Never request them with an absent or empty provider credential.
++    disable_updates = !google_apis::HasAPIKeyConfigured() ||
++                      google_apis::GetAPIKey().empty();
++  }
++  return ::safe_browsing::GetSBProtocolConfig(GetProtocolConfigClientName(),
++                                            disable_updates);
+ }
+ 
+ }  // namespace safe_browsing
+--- /dev/null
++++ b/chrome/browser/safe_browsing/taiga_protocol_config_test.cc
+@@ -0,0 +1,80 @@
++// Copyright 2026 The TAIGA Authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++// Offline configuration regression. No network service is constructed.
++// The synthetic string below is not a provider credential or a storage key.
++#include <cstdio>
++#include <memory>
++
++#include "base/at_exit.h"
++#include "base/command_line.h"
++#include "base/feature_list.h"
++#include "chrome/browser/safe_browsing/chrome_sb_protocol_config_provider.h"
++#include "chrome/common/chrome_switches.h"
++#include "components/safe_browsing/core/browser/db/sb_protocol_config.h"
++#include "google_apis/api_key_cache.h"
++#include "google_apis/default_api_keys.h"
++#include "google_apis/google_api_keys.h"
++
++namespace defaults {
++#include "google_apis/default_api_keys-inc.cc"
++}  // namespace defaults
++
++int main(int argc, char** argv) {
++  base::AtExitManager at_exit;
++  base::CommandLine::Init(argc, argv);
++  auto features = std::make_unique<base::FeatureList>();
++  features->InitFromCommandLine("", "");
++  base::FeatureList::SetInstance(std::move(features));
++
++  constexpr char kConfigured[] = "taiga-offline-config-test-not-a-credential";
++  constexpr const char* kUnset = google_apis::DefaultApiKeys::kUnsetApiToken;
++  struct Case {
++    const char* label;
++    const char* key;
++    bool background_disabled;
++    bool taiga_policy;
++    bool expect_updates_disabled;
++  };
++  const Case cases[] = {
++      {"legacy-default-unset", kUnset, false, false, false},
++      {"legacy-default-empty", "", false, false, false},
++      {"legacy-default-configured", kConfigured, false, false, false},
++      {"legacy-background-off-unset", kUnset, true, false, true},
++      {"legacy-background-off-empty", "", true, false, true},
++      {"legacy-background-off-configured", kConfigured, true, false, true},
++      {"taiga-no-background-switch-unset", kUnset, false, true, true},
++      {"taiga-no-background-switch-empty", "", false, true, true},
++      {"taiga-no-background-switch-configured", kConfigured, false, true, false},
++      {"taiga-background-off-unset", kUnset, true, true, true},
++      {"taiga-background-off-empty", "", true, true, true},
++      {"taiga-background-off-configured", kConfigured, true, true, false},
++  };
++  int failures = 0;
++  for (const Case& test : cases) {
++    auto keys = defaults::GetDefaultApiKeysFromDefinedValues();
++    keys.allow_override_via_environment = false;
++    keys.google_api_key = test.key;
++    google_apis::ApiKeyCache cache(keys);
++    auto restore_cache = google_apis::SetScopedApiKeyCacheForTesting(&cache);
++    auto* command = base::CommandLine::ForCurrentProcess();
++    command->RemoveSwitch(switches::kDisableBackgroundNetworking);
++    command->RemoveSwitch("taiga-safe-browsing-updates");
++    if (test.background_disabled)
++      command->AppendSwitch(switches::kDisableBackgroundNetworking);
++    if (test.taiga_policy)
++      command->AppendSwitch("taiga-safe-browsing-updates");
++    const auto config = safe_browsing::GetSBProtocolConfig();
++    const bool passed =
++        config.disable_auto_update == test.expect_updates_disabled &&
++        config.key_param == test.key &&
++        command->HasSwitch(switches::kDisableBackgroundNetworking) ==
++            test.background_disabled;
++    std::printf("%s %s\n", passed ? "PASS" : "FAIL", test.label);
++    if (!passed)
++      ++failures;
++  }
++  std::printf("Cases: 12; failures: %d; network service started: false\n", failures);
++  return failures ? 1 : 0;
++}

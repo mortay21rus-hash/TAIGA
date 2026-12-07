@@ -1,0 +1,70 @@
+--- a/libcef/browser/chrome/browser_delegate.h
++++ b/libcef/browser/chrome/browser_delegate.h
+@@ -116,6 +116,10 @@
+   virtual void SetAsDelegate(content::WebContents* web_contents,
+                              bool set_delegate) = 0;
+ 
++  // An explicit API request, including an already-active underlying tab.
++  // This is distinct from incidental focus restoration while closing.
++  virtual void OnTabActivationRequested(content::WebContents*) {}
++
+   // Return true to show the status bubble. This should consistently return the
+   // same value for the lifespan of a Browser.
+   virtual bool ShowStatusBubble(bool show_by_default) {
+--- a/libcef/browser/chrome/chrome_browser_delegate.h
++++ b/libcef/browser/chrome/chrome_browser_delegate.h
+@@ -69,6 +69,7 @@
+       content::WebContents* new_contents) override;
+   void SetAsDelegate(content::WebContents* web_contents,
+                      bool set_delegate) override;
++  void OnTabActivationRequested(content::WebContents* web_contents) override;
+   bool ShowStatusBubble(bool show_by_default) override;
+   bool HandleCommand(int command_id,
+                      WindowOpenDisposition disposition) override;
+--- a/libcef/browser/chrome/chrome_browser_delegate.cc
++++ b/libcef/browser/chrome/chrome_browser_delegate.cc
+@@ -19,6 +19,7 @@
+ #include "cef/libcef/browser/chrome/views/chrome_child_window.h"
+ #include "cef/libcef/browser/devtools/devtools_window_runner.h"
+ #include "cef/libcef/browser/request_context_impl.h"
++#include "cef/libcef/browser/thread_util.h"
+ #include "cef/libcef/browser/views/browser_view_impl.h"
+ #include "cef/libcef/browser/views/window_impl.h"
+ #include "cef/libcef/common/app_manager.h"
+@@ -28,6 +29,7 @@
+ #include "chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h"
+ #include "chrome/browser/ui/window_feature_controller/window_feature_controller.h"
+ #include "content/public/browser/global_routing_id.h"
++#include "include/cef_process_message.h"
+ #include "third_party/blink/public/mojom/page/draggable_region.mojom.h"
+ 
+ ChromeBrowserDelegate::ChromeBrowserDelegate(
+@@ -50,6 +52,28 @@
+ }
+ 
+ ChromeBrowserDelegate::~ChromeBrowserDelegate() = default;
++
++void ChromeBrowserDelegate::OnTabActivationRequested(
++    content::WebContents* web_contents) {
++  CEF_REQUIRE_UIT();
++  if (!web_contents ||
++      !base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "taiga-native-browser-chrome")) {
++    return;
++  }
++  auto host = ChromeBrowserHostImpl::GetBrowserForContents(web_contents);
++  if (!host || host->browser() != browser_.get()) {
++    return;
++  }
++  auto client = host->client();
++  auto frame = host->GetMainFrame();
++  if (client && frame) {
++    // Private browser-process notification, never a renderer binding. The
++    // embedder must defer mutations until this API/observer stack unwinds.
++    auto message = CefProcessMessage::Create("TAIGA.TabActivation");
++    client->OnProcessMessageReceived(host, frame, PID_BROWSER, message);
++  }
++}
+ 
+ // static
+ Browser* ChromeBrowserDelegate::CreateDevToolsBrowser(
