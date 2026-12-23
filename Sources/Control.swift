@@ -531,10 +531,10 @@ extension BrowserModel {
           let tab = reopenClosedTab(id: savedID, profile: owner) else { throw BrowserFailure(message: "Закрытая вкладка уже восстановлена или недоступна") }
     return ["id": tab.id, "url": tab.url, "profile": profile]
    }
-   if operation == "hide" { historyPopoverOpen = false; return ["requested": true, "openRequested": false] }
+   if operation == "hide" { if library?.section == .history { dismissLibrary() }; return ["requested": true, "openRequested": false] }
    if operation == "show" {
     guard let coordinator, !isTransitioning, !closing, nativeSheet == nil, !coordinator.hasAttachedSheet else { throw BrowserFailure(message: "Заверши открытый диалог перед показом истории") }
-    coordinator.window.makeKeyAndOrderFront(nil); tabHistoryPopoverOpen = false; historyPopoverOpen = true
+    coordinator.historyAction()
     return ["requested": true, "openRequested": true]
    }
    if operation == "remove" {
@@ -604,7 +604,7 @@ extension BrowserModel {
    if operation == "show" { coordinator?.showSettings() }
    if operation == "hide" {
     guard settingsWindow?.attachedSheet == nil else { throw PreferencesError(message: "Заверши открытый диалог настроек") }
-    settingsWindow?.orderOut(nil)
+    settingsWindow?.hideBrowserPanel()
    }
    return try JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences))
   case "download_settings":
@@ -673,7 +673,10 @@ extension BrowserModel {
    }
    let catalog = try await refreshInstalledExtensions()
    return ["available": engine.usesPersistentExtensions && extensionsReady, "loading": extensionsLoading, "extensions": try JSONSerialization.jsonObject(with: JSONEncoder().encode(catalog))] as [String: Any]
-  case "import_extensions": await importExtensions(); return ["status": status]
+  case "import_extensions":
+   let source = try SessionImportStore.importSource(p, description: "папке профиля")
+   await importExtensions(from: source)
+   return ["status": status]
   case "authorize_update":
    let job: UpdateAuthorization
    if let path = p["path"] as? String { job = try updateAuthorizer.start(path: path) }
@@ -730,10 +733,13 @@ extension BrowserModel {
     coordinator.layout()
    }
    return try await command(["action": "geometry", "diagnostics": p["diagnostics"] as? Bool ?? false])
+  #if TAIGA_TEST_START_INPUT
+  case "test_start_input": return try exerciseStartPage(p, in: coordinator?.window)
+  #endif
   case "geometry":
    guard let window = coordinator?.window else { return [:] as [String: Any] }
    func rect(_ r: NSRect) -> [String: Double] { ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height] }
-   var result: [String: Any] = ["window": rect(window.frame), "chromeHeight": chromeHeight, "surfaces": (window.childWindows ?? []).filter { $0.isVisible && TAEngineOwnsSurface(Unmanaged.passUnretained($0).toOpaque()) }.map { rect($0.frame) }, "keychainUIBlocked": TAEngineKeychainUIBlocked(), "visible": window.isVisible, "movable": window.isMovable, "downloadsWindow": coordinator?.downloadsWindow.map { rect($0.frame) } ?? [:], "fullscreen": window.styleMask.contains(.fullScreen), "key": window.isKeyWindow, "appActive": NSApp.isActive, "keyWindow": NSApp.keyWindow?.title ?? "", "modalWindow": NSApp.modalWindow?.title ?? "", "sheet": window.attachedSheet?.title ?? ""] as [String: Any]
+   var result: [String: Any] = ["window": rect(window.frame), "chromeHeight": chromeHeight, "surfaces": (window.childWindows ?? []).filter { $0.isVisible && TAEngineOwnsSurface(Unmanaged.passUnretained($0).toOpaque()) }.map { rect($0.frame) }, "keychainUIBlocked": TAEngineKeychainUIBlocked(), "visible": window.isVisible, "movable": window.isMovable, "downloadsWindow": [String: Int](), "library": library?.section.rawValue ?? "", "libraryAnchor": library?.anchor.rawValue ?? "", "fullscreen": window.styleMask.contains(.fullScreen), "key": window.isKeyWindow, "appActive": NSApp.isActive, "keyWindow": NSApp.keyWindow?.title ?? "", "modalWindow": NSApp.modalWindow?.title ?? "", "sheet": window.attachedSheet?.title ?? ""] as [String: Any]
    result["appHidden"] = NSApp.isHidden
    if p["diagnostics"] as? Bool == true {
     result["threatWarningVisible"] = window.isVisible && current?.blockedHost != nil && coordinator?.newtab.isHidden == false
@@ -744,6 +750,27 @@ extension BrowserModel {
     result["miniaturized"] = window.isMiniaturized
     result["pageFullscreen"] = coordinator?.isPageFullscreen ?? false
     result["toolbarBackdrop"] = coordinator?.pageBackdrop.diagnostics ?? [:]
+    if Bundle.main.bundleIdentifier == "app.taiga.browser.dev" {
+     result["railOffsetX"] = coordinator?.appRail.frame.minX ?? 0
+     result["panelSprings"] = NSApp.windows.filter(\.isVisible).compactMap { window -> [String: Any]? in
+      guard let layer = window.contentView?.layer, layer.animation(forKey: BrowserMotion.key) != nil else { return nil }
+      let transform = layer.presentation()?.transform ?? CATransform3DIdentity
+      return ["number": window.windowNumber, "scale": transform.m11, "x": transform.m41, "y": transform.m42]
+     }
+     result["panelReturns"] = NSApp.windows.filter(\.isVisible).compactMap { window -> [String: Any]? in
+      guard let layer = window.returnLayer, layer.animation(forKey: BrowserMotion.returnKey) != nil,
+            let current = layer.presentation() else { return nil }
+      let scale = current.transform.m11
+      let frame = window.frame
+      let x = frame.minX + layer.position.x + current.transform.m41 + (0.5 - layer.anchorPoint.x) * layer.bounds.width * scale
+      let sign: CGFloat = layer.superlayer?.isGeometryFlipped == true ? -1 : 1
+      let y = frame.midY + sign * (layer.position.y - frame.height / 2 + current.transform.m42 + (0.5 - layer.anchorPoint.y) * layer.bounds.height * scale)
+      return ["number": window.windowNumber, "scale": scale, "opacity": current.opacity,
+              "x": x, "y": y, "passThrough": window.ignoresMouseEvents,
+              "live": TAEngineOwnsSurface(Unmanaged.passUnretained(window).toOpaque())]
+     }
+     result["reduceMotion"] = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
     result["nativeWindows"] = NSApp.windows.map { item in
      ["number": item.windowNumber, "parent": item.parent?.windowNumber ?? -1, "visible": item.isVisible, "occluded": !item.occlusionState.contains(.visible), "key": item.isKeyWindow, "main": item === window, "ownedSurface": TAEngineOwnsSurface(Unmanaged.passUnretained(item).toOpaque()), "level": item.level.rawValue, "style": item.styleMask.rawValue, "frame": rect(item.frame), "content": item.contentView.map { rect($0.frame) } ?? [:], "class": NSStringFromClass(type(of: item)), "frameClass": item.contentView?.superview.map { NSStringFromClass(type(of: $0)) } ?? ""] as [String: Any]
     }

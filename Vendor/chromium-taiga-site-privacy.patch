@@ -1,0 +1,584 @@
+diff --git a/components/policy/core/browser/configuration_policy_pref_store.cc b/components/policy/core/browser/configuration_policy_pref_store.cc
+--- a/components/policy/core/browser/configuration_policy_pref_store.cc
++++ b/components/policy/core/browser/configuration_policy_pref_store.cc
+@@ -71,6 +71,18 @@
+     prefs.SetBoolean(pref, false);
+   }
+   prefs.SetString("dns_over_https.mode", "off");
++  // CookieControlsMode::kBlockThirdParty. Keep explicit site permissions,
++  // partitioned cookies and first-party session restore under Chromium control.
++  prefs.SetInteger("profile.cookie_controls_mode", 1);
++  prefs.SetBoolean("enable_a_ping", false);
++  prefs.SetString("webrtc.ip_handling_policy", "default_public_interface_only");
++  // Keep local-only conferencing and development peers functional without
++  // exposing additional interfaces to public documents.
++  base::ListValue local_rtc;
++  for (const char* host : {"127.0.0.1", "localhost", "[::1]"}) {
++    local_rtc.Append(base::DictValue().Set("url", host).Set("handling", "default"));
++  }
++  prefs.SetValue("webrtc.ip_handling_url", base::Value(std::move(local_rtc)));
+   prefs.SetInteger("net.network_prediction_options", 2);  // Never.
+   prefs.SetInteger("variations_restrictions_by_policy", 2);  // All disabled.
+ }
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3785,6 +3785,24 @@
+   GetContentClient()->browser()->AppendExtraCommandLineSwitches(
+       command_line, GetDeprecatedID());
+ 
++  // One independent ephemeral value per browser context. Never use a
++  // profile path, persistent identifier or the context's own security token.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-google-privacy") &&
++      !IsPdf() && !command_line->HasSwitch("extension-process")) {
++    struct PrivacySession final : base::SupportsUserData::Data {
++      const std::string seed = base::UnguessableToken::Create().ToString();
++    };
++    static const char kPrivacySessionKey[] = "taiga-site-privacy";
++    auto* session = static_cast<PrivacySession*>(
++        browser_context_->GetUserData(kPrivacySessionKey));
++    if (!session) {
++      auto data = std::make_unique<PrivacySession>();
++      session = data.get();
++      browser_context_->SetUserData(kPrivacySessionKey, std::move(data));
++    }
++    command_line->AppendSwitchASCII(kPrivacySessionKey, session->seed);
++  }
++
+   if (IsPdf())
+     command_line->AppendSwitch(switches::kPdfRenderer);
+ 
+diff --git a/net/cert/cert_verify_proc.cc b/net/cert/cert_verify_proc.cc
+--- a/net/cert/cert_verify_proc.cc
++++ b/net/cert/cert_verify_proc.cc
+@@ -478,6 +478,26 @@
+     rv = MapCertStatusToNetError(verify_result->cert_status);
+   }
+ 
++  // The supplemental TAIGA root is valid only for the two national DNS
++  // suffixes. Check the actual destination after normal verification, including
++  // multi-SAN and IP certificates. Never grant trust or clear another error.
++  constexpr SHA256HashValue kTaigaNationalRoot = {
++      0x02, 0xb8, 0x22, 0x0c, 0x07, 0x07, 0x28, 0xdb,
++      0x77, 0x1d, 0x9a, 0xc5, 0x9e, 0x54, 0x52, 0x1c,
++      0x4e, 0xdd, 0xad, 0x21, 0xa7, 0x83, 0xbb, 0x26,
++      0xcf, 0xdf, 0x19, 0xc1, 0xdb, 0x0f, 0xae, 0x37};
++  if (std::ranges::contains(verify_result->public_key_hashes, kTaigaNationalRoot)) {
++    std::string_view host(hostname);
++    if (host.ends_with('.')) {
++      host.remove_suffix(1);
++    }
++    if (!base::EndsWith(host, ".ru", base::CompareCase::INSENSITIVE_ASCII) &&
++        !base::EndsWith(host, ".xn--p1ai", base::CompareCase::INSENSITIVE_ASCII)) {
++      verify_result->cert_status |= CERT_STATUS_NAME_CONSTRAINT_VIOLATION;
++      rv = MapCertStatusToNetError(verify_result->cert_status);
++    }
++  }
++
+   if (!cert->VerifyNameMatch(hostname)) {
+     verify_result->cert_status |= CERT_STATUS_COMMON_NAME_INVALID;
+     rv = MapCertStatusToNetError(verify_result->cert_status);
+diff --git a/services/network/network_service_network_delegate.cc b/services/network/network_service_network_delegate.cc
+--- a/services/network/network_service_network_delegate.cc
++++ b/services/network/network_service_network_delegate.cc
+@@ -21,6 +21,7 @@
+ #include "net/base/features.h"
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
++#include "net/base/url_util.h"
+ #include "net/base/net_errors.h"
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/cookies/cookie_setting_override.h"
+@@ -46,6 +47,33 @@
+ namespace network {
+ 
+ namespace {
++
++// Offline coverage before the updated domain feed is available.
++// Never block top-level destinations or extension-originated traffic here.
++bool IsTaigaTracker(const GURL& url) {
++  constexpr std::string_view domains[] = {
++      "adfox.ru", "adservice.google.com", "adsrvr.org", "adnxs.com",
++      "analytics.tiktok.com", "bat.bing.com", "clarity.ms", "criteo.com",
++      "criteo.net", "doubleclick.net", "fingerprint.com", "fingerprintjs.com",
++      "fpjs.io", "fptcdn.com", "google-analytics.com", "googleadservices.com",
++      "googlesyndication.com", "googletagmanager.com", "googletagservices.com",
++      "hotjar.com", "hotjar.io", "mc.yandex.com", "mc.yandex.ru",
++      "metrika.yandex.ru", "pixel.rubiconproject.com", "pixel.wp.com",
++      "scorecardresearch.com", "stats.g.doubleclick.net", "top-fwz1.mail.ru",
++      "top.mail.ru", "webvisor.com", "webvisor.org", "yandexadexchange.net"};
++  for (auto domain : domains) {
++    if (url.DomainIs(domain)) {
++      return true;
++    }
++  }
++  return (url.DomainIs("connect.facebook.net") &&
++          url.path().ends_with("/fbevents.js")) ||
++         (url.DomainIs("facebook.com") &&
++          (url.path() == "/tr" || url.path().starts_with("/tr/") ||
++           url.path().ends_with("/fbevents.js"))) ||
++         (url.DomainIs("vk.com") && url.path() == "/rtrg") ||
++         (url.DomainIs("yandex.ru") && url.path().starts_with("/metrika/"));
++}
+ 
+ // Cover browser-originated service requests even when their paths change.
+ // Navigations and requests from website or extension origins bypass this check.
+@@ -151,6 +179,48 @@
+         IsGoogleServiceHost(*effective_url)) {
+       return net::ERR_BLOCKED_BY_CLIENT;
+     }
++    const auto& top = request->isolation_info().top_frame_origin();
++    const bool web = (!initiator || initiator->opaque() ||
++                      initiator->GetURL().SchemeIsHTTPOrHTTPS()) &&
++                     (effective_url->SchemeIsHTTPOrHTTPS() ||
++                      effective_url->SchemeIsWSOrWSS());
++    if (web && effective_url->DomainIs("onion")) {
++      return net::ERR_BLOCKED_BY_CLIENT;
++    }
++    if (web && top && top->GetURL().SchemeIsHTTPOrHTTPS() &&
++        request->isolation_info().request_type() !=
++            net::IsolationInfo::RequestType::kMainFrame) {
++      if (net::IsLocalhost(*effective_url) && !net::IsLocalhost(top->GetURL())) {
++        return net::ERR_BLOCKED_BY_CLIENT;
++      }
++      if (IsTaigaTracker(*effective_url) &&
++          !net::registry_controlled_domains::SameDomainOrHost(
++              top->GetURL(), *effective_url,
++              net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES)) {
++        return net::ERR_BLOCKED_BY_CLIENT;
++      }
++    }
++    // Preserve stricter policies and never synthesize a missing referrer.
++    if (web && !request->referrer().empty()) {
++      GURL referrer(request->referrer());
++      if (referrer.SchemeIsHTTPOrHTTPS() &&
++          !url::Origin::Create(referrer).IsSameOriginWith(*effective_url)) {
++        request->SetReferrer(referrer.SchemeIsCryptographic() &&
++                                     !effective_url->SchemeIsCryptographic()
++                                 ? std::string()
++                                 : url::Origin::Create(referrer).GetURL().spec());
++      }
++    }
++    if (web) {
++      constexpr const char* hints[] = {
++          "Sec-CH-UA-Arch", "Sec-CH-UA-Bitness", "Sec-CH-UA-Form-Factors",
++          "Sec-CH-UA-Full-Version", "Sec-CH-UA-Full-Version-List",
++          "Sec-CH-UA-Model", "Sec-CH-UA-Platform-Version", "Sec-CH-UA-WoW64",
++          "Device-Memory", "Sec-CH-Device-Memory"};
++      for (const char* hint : hints) {
++        request->RemoveRequestHeaderByName(hint);
++      }
++    }
+     // Final boundary for headers inserted by the browser or a renderer.
+     request->RemoveRequestHeaderByName("X-Client-Data");
+     request->RemoveRequestHeaderByName("X-Chrome-Connected");
+diff --git a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+--- a/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
++++ b/third_party/blink/renderer/core/frame/navigator_concurrent_hardware.cc
+@@ -3,13 +3,18 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_concurrent_hardware.h"
++#include "base/command_line.h"
+ 
+ #include "base/system/sys_info.h"
+ 
+ namespace blink {
+ 
+ unsigned NavigatorConcurrentHardware::hardwareConcurrency() const {
+-  return static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
++  const unsigned cores = static_cast<unsigned>(base::SysInfo::NumberOfProcessors());
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy")) {
++    return cores >= 8 ? 8u : (cores >= 4 ? 4u : 2u);
++  }
++  return cores;
+ }
+ 
+ }  // namespace blink
+diff --git a/third_party/blink/renderer/core/frame/navigator_ua_data.cc b/third_party/blink/renderer/core/frame/navigator_ua_data.cc
+--- a/third_party/blink/renderer/core/frame/navigator_ua_data.cc
++++ b/third_party/blink/renderer/core/frame/navigator_ua_data.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/frame/navigator_ua_data.h"
++#include "base/command_line.h"
+ 
+ #include "base/compiler_specific.h"
+ #include "base/numerics/safe_conversions.h"
+@@ -113,6 +114,9 @@
+   // To determine whether a document is allowed to get high-entropy
+   // client hints returned by navigator.userAgentData.getHighEntropyValues(),
+   // we need to check the "ch-ua-high-entropy-values" policy:
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy")) {
++    return false;
++  }
+   return execution_context->IsFeatureEnabled(
+       network::mojom::PermissionsPolicyFeature::kClientHintUAHighEntropyValues,
+       ReportOptions::kReportOnFailure,
+diff --git a/third_party/blink/renderer/core/frame/screen.cc b/third_party/blink/renderer/core/frame/screen.cc
+--- a/third_party/blink/renderer/core/frame/screen.cc
++++ b/third_party/blink/renderer/core/frame/screen.cc
+@@ -27,6 +27,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/frame/screen.h"
++#include "base/command_line.h"
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "services/network/public/mojom/permissions_policy/permissions_policy_feature.mojom-blink.h"
+@@ -106,7 +107,7 @@
+   // https://drafts.csswg.org/cssom-view/#dom-screen-colordepth
+   unsigned unknown_color_depth = 24u;
+ 
+-  if (!DomWindow()) {
++  if (!DomWindow() || base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy")) {
+     return unknown_color_depth;
+   }
+   return GetScreenInfo().depth == 0
+@@ -121,25 +122,25 @@
+ int Screen::availLeft() const {
+   if (!DomWindow())
+     return 0;
+-  return GetRect(/*available=*/true).x();
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy") ? 0 : GetRect(/*available=*/true).x();
+ }
+ 
+ int Screen::availTop() const {
+   if (!DomWindow())
+     return 0;
+-  return GetRect(/*available=*/true).y();
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy") ? 0 : GetRect(/*available=*/true).y();
+ }
+ 
+ int Screen::availHeight() const {
+   if (!DomWindow())
+     return 0;
+-  return GetRect(/*available=*/true).height();
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy") ? height() : GetRect(/*available=*/true).height();
+ }
+ 
+ int Screen::availWidth() const {
+   if (!DomWindow())
+     return 0;
+-  return GetRect(/*available=*/true).width();
++  return base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy") ? width() : GetRect(/*available=*/true).width();
+ }
+ 
+ void Screen::Trace(Visitor* visitor) const {
+diff --git a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+--- a/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
++++ b/third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/core/html/canvas/canvas_async_blob_creator.h"
++#include "third_party/blink/renderer/core/taiga_privacy.h"
+ 
+ #include "base/location.h"
+ #include "base/metrics/histogram_functions.h"
+@@ -212,6 +213,7 @@
+       skia_image_->readPixels(info, pixel, info.minRowBytes(), 0, 0);
+     }
+ 
++    skia_image_ = taiga::ExportCopy(skia_image_, context);
+     if (skia_image_->peekPixels(&src_data_)) {
+       static_bitmap_image_loaded_ = true;
+ 
+diff --git a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+--- a/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
++++ b/third_party/blink/renderer/core/html/canvas/html_canvas_element.cc
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/core/html/canvas/html_canvas_element.h"
++#include "third_party/blink/renderer/core/taiga_privacy.h"
+ 
+ #include <math.h>
+ 
+@@ -1459,8 +1460,20 @@
+ 
+   scoped_refptr<StaticBitmapImage> image_bitmap = Snapshot(source_buffer);
+   if (image_bitmap) {
+-    std::unique_ptr<ImageDataBuffer> data_buffer =
+-        ImageDataBuffer::Create(image_bitmap);
++    std::unique_ptr<ImageDataBuffer> data_buffer;
++    SkPixmap pixels;
++    sk_sp<SkImage> exported;
++    if (taiga::Eligible(image_bitmap->PaintImageForCurrentFrame().GetSkImageInfo())) {
++      exported = taiga::ExportCopy(
++          image_bitmap->PaintImageForCurrentFrame().GetSwSkImage(),
++          GetExecutionContext());
++      if (exported && exported->peekPixels(&pixels)) {
++        data_buffer = ImageDataBuffer::Create(pixels);
++      }
++    }
++    if (!data_buffer) {
++      data_buffer = ImageDataBuffer::Create(image_bitmap);
++    }
+     if (!data_buffer)
+       return String("data:,");
+ 
+diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+--- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
++++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.h"
++#include "third_party/blink/renderer/core/taiga_privacy.h"
+ 
+ #include <cmath>
+ #include <cstdint>
+@@ -556,6 +557,13 @@
+         snapshot->PaintImageForCurrentFrame().readPixels(
+             image_data_pixmap.info(), image_data_pixmap.writable_addr(),
+             image_data_pixmap.rowBytes(), sx, sy);
++    if (read_pixels_successful && taiga::Eligible(image_data_pixmap.info())) {
++      if (auto seed = taiga::SiteSeed(
++              GetCanvasRenderingContextHost()->GetTopExecutionContext(),
++              "canvas")) {
++        taiga::ProtectPixels(image_data_pixmap, *seed);
++      }
++    }
+     if (!read_pixels_successful) {
+       SkIRect bounds =
+           snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
+diff --git a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+--- a/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
++++ b/third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.cc
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/webgl/webgl_rendering_context_base.h"
++#include "third_party/blink/renderer/core/taiga_privacy.h"
+ 
+ #include <inttypes.h>
+ 
+@@ -4216,6 +4217,9 @@
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedRendererWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
++        if (taiga::SiteSeed(GetExecutionContext(), "webgl")) {
++          return WebGLAny(script_state, String("WebKit WebGL"));
++        }
+         return WebGLAny(script_state,
+                         String(ContextGL()->GetString(GL_RENDERER)));
+       }
+@@ -4225,6 +4229,9 @@
+       return ScriptValue::CreateNull(script_state->GetIsolate());
+     case WebGLDebugRendererInfo::kUnmaskedVendorWebgl:
+       if (ExtensionEnabled(kWebGLDebugRendererInfoName)) {
++        if (taiga::SiteSeed(GetExecutionContext(), "webgl")) {
++          return WebGLAny(script_state, String("WebKit"));
++        }
+         return WebGLAny(script_state,
+                         String(ContextGL()->GetString(GL_VENDOR)));
+       }
+@@ -4549,6 +4556,11 @@
+     }
+   }
+ 
++  if (auto seed = taiga::SiteSeed(GetExecutionContext(), "webgl")) {
++    for (wtf_size_t i = result.size(); i > 1; --i) {
++      std::swap(result[i - 1], result[(*seed)[i % seed->size()] % i]);
++    }
++  }
+   return result;
+ }
+ 
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+--- a/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu_adapter.cc
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ #include "third_party/blink/renderer/modules/webgpu/gpu_adapter.h"
++#include "base/command_line.h"
+ 
+ #include "services/metrics/public/cpp/ukm_builders.h"
+ #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
+@@ -126,6 +127,11 @@
+ GPUAdapterInfo* GPUAdapter::CreateAdapterInfoForAdapter() {
+   bool is_fallback_adapter = adapter_type_ == wgpu::AdapterType::CPU;
+ 
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy")) {
++    return MakeGarbageCollected<GPUAdapterInfo>(
++        String(""), String(""), subgroup_min_size_, subgroup_max_size_,
++        is_fallback_adapter);
++  }
+   GPUAdapterInfo* info;
+   if (RuntimeEnabledFeatures::WebGPUDeveloperFeaturesEnabled()) {
+     // If WebGPU developer features have been enabled then provide all available
+diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+--- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
++++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include "third_party/blink/renderer/modules/webaudio/offline_audio_context.h"
++#include "third_party/blink/renderer/core/taiga_privacy.h"
+ 
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/histogram_macros.h"
+@@ -442,6 +443,19 @@
+       return;
+     }
+ 
++    // Only completed offline analysis buffers. Leave live playback, input,
++    // silence and the samples used by the rendering graph untouched.
++    if (auto seed = taiga::SiteSeed(GetExecutionContext(), "offline-audio")) {
++      for (unsigned c = 0; c < rendered_buffer->numberOfChannels(); ++c) {
++        auto samples = rendered_buffer->getChannelData(c)->AsSpan();
++        constexpr float step = 0.00000011920928955078125f;
++        const float scale = 1.0f - (1 + ((*seed)[c % seed->size()] & 63)) * step;
++        size_t index = 0;
++        for (auto& sample : samples) {
++          sample *= scale - step * ((*seed)[index++ % seed->size()] & 3);
++        }
++      }
++    }
+     // Call the offline rendering completion event listener and resolve the
+     // promise too.
+     DispatchEvent(*OfflineAudioCompletionEvent::Create(rendered_buffer));
+diff --git a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+--- a/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
++++ b/third_party/blink/renderer/platform/fonts/mac/font_cache_mac.mm
+@@ -28,6 +28,7 @@
+  */
+ 
+ #import "third_party/blink/renderer/platform/fonts/font_cache.h"
++#include "base/command_line.h"
+ 
+ #import <AppKit/AppKit.h>
+ #import <CoreFoundation/CoreFoundation.h>
+@@ -417,6 +418,20 @@
+   if (!matched_font)
+     return nullptr;
+ 
++  // Only expose system fonts for local family lookups. Network webfonts
++  // and CoreText fallback for missing glyphs take separate paths.
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch("taiga-site-privacy")) {
++    ScopedCFTypeRef<CFTypeRef> url(
++        CTFontCopyAttribute(matched_font.get(), kCTFontURLAttribute));
++    if (url && CFGetTypeID(url.get()) == CFURLGetTypeID()) {
++      ScopedCFTypeRef<CFStringRef> path(CFURLCopyFileSystemPath(
++          static_cast<CFURLRef>(url.get()), kCFURLPOSIXPathStyle));
++      if (path && !CFStringHasPrefix(path.get(), CFSTR("/System/"))) {
++        return nullptr;
++      }
++    }
++  }
++
+   CTFontSymbolicTraits matched_font_traits =
+       CTFontGetSymbolicTraits(matched_font.get());
+ 
+diff --git a/third_party/blink/renderer/core/taiga_privacy.h b/third_party/blink/renderer/core/taiga_privacy.h
+new file mode 100644
+--- /dev/null
++++ b/third_party/blink/renderer/core/taiga_privacy.h
+@@ -0,0 +1,104 @@
++#ifndef THIRD_PARTY_BLINK_RENDERER_CORE_TAIGA_PRIVACY_H_
++#define THIRD_PARTY_BLINK_RENDERER_CORE_TAIGA_PRIVACY_H_
++
++#include "base/command_line.h"
++#include "base/containers/span.h"
++#include "crypto/hmac.h"
++#include "third_party/blink/renderer/core/execution_context/execution_context.h"
++#include "third_party/blink/renderer/platform/loader/fetch/fetch_context.h"
++#include "third_party/blink/renderer/platform/loader/fetch/resource_fetcher.h"
++#include "third_party/blink/renderer/platform/network/blink_schemeful_site.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "third_party/skia/include/core/SkImage.h"
++
++namespace blink::taiga {
++
++using Seed = std::array<uint8_t, 32>;
++
++// The top frame partitions embedded scripts the same way as other scripts
++// on the page. Dedicated workers inherit the top origin. A detached worker
++// without one gets a scope-local value, never a shared tracker origin.
++inline std::optional<Seed> SiteSeed(ExecutionContext* context,
++                                    std::string_view surface) {
++  if (!context || context->IsContextDestroyed()) {
++    return std::nullopt;
++  }
++  auto key = base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++      "taiga-site-privacy");
++  if (key.empty()) {
++    return std::nullopt;
++  }
++  auto* fetcher = context->Fetcher();
++  auto origin = fetcher ? fetcher->Context().GetTopFrameOrigin() : nullptr;
++  std::string partition;
++  if (origin && !origin->IsOpaque()) {
++    if (origin->Protocol() != "https" && origin->Protocol() != "http") {
++      return std::nullopt;
++    }
++    partition = BlinkSchemefulSite(origin).Serialize().Utf8();
++  } else {
++    partition = context->GetExecutionContextToken().ToString();
++  }
++  partition.push_back('/');
++  partition.append(surface);
++  return crypto::hmac::SignSha256(base::as_byte_span(key),
++                                   base::as_byte_span(partition));
++}
++
++// Only touch the caller's copy. Avoid changing transparent pixels, solid
++// swatches, alpha and HDR image data. Limit the cost for large photo exports.
++inline bool Eligible(const SkImageInfo& info) {
++  return info.width() >= 8 && info.height() >= 2 &&
++         info.width() <= 4096 && info.height() <= 4096 &&
++         static_cast<int64_t>(info.width()) * info.height() <= 1048576 &&
++         (info.colorType() == kRGBA_8888_SkColorType ||
++          info.colorType() == kBGRA_8888_SkColorType);
++}
++
++inline void ProtectPixels(const SkPixmap& pixels, const Seed& seed) {
++  if (!Eligible(pixels.info())) {
++    return;
++  }
++  uint32_t state = 0;
++  for (auto byte : seed) {
++    state = state * 31u + byte;
++  }
++  const int width = pixels.width();
++  int changed = 0;
++  for (int y = 0; y < pixels.height() && changed < 128; ++y) {
++    // SAFETY: Eligible restricts the pixmap to 32-bit pixels. The caller
++    // provides writable storage for all rows, excluding row padding.
++    auto row = UNSAFE_BUFFERS(base::span(pixels.writable_addr32(0, y),
++                                         static_cast<size_t>(width)));
++    for (int x = 1; x < width && changed < 128; ++x) {
++      const auto pixel = row[x];
++      if ((pixel >> 24) != 255 || (pixel & 0xfffcfcfcu) ==
++                                       (row[x - 1] & 0xfffcfcfcu)) {
++        continue;
++      }
++      state = state * 1664525u + 1013904223u;
++      if ((state >> 30) == 0) {
++        row[x] ^= 1u << (8 * ((state >> 16) % 3));
++        ++changed;
++      }
++    }
++  }
++}
++
++inline sk_sp<SkImage> ExportCopy(sk_sp<SkImage> image, ExecutionContext* context) {
++  if (!image || !Eligible(image->imageInfo())) {
++    return image;
++  }
++  auto seed = SiteSeed(context, "canvas");
++  SkBitmap bitmap;
++  if (!seed || !bitmap.tryAllocPixels(image->imageInfo()) ||
++      !image->readPixels(bitmap.pixmap(), 0, 0)) {
++    return image;
++  }
++  ProtectPixels(bitmap.pixmap(), *seed);
++  bitmap.setImmutable();
++  return bitmap.asImage();
++}
++
++}  // namespace blink::taiga
++#endif  // THIRD_PARTY_BLINK_RENDERER_CORE_TAIGA_PRIVACY_H_

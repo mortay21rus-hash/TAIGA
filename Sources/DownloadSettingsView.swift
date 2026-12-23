@@ -64,7 +64,7 @@ extension BrowserModel {
  private func chooseFolder() {
   guard let window = model.settingsWindow, window.attachedSheet == nil, let preferences else { return }
   let owner = model.profile
-  let panel = NSOpenPanel(); panel.title = "Папка загрузок"; panel.prompt = "Выбрать"
+  let panel = NSOpenPanel(); panel.title = BrowserUI.string("Папка загрузок"); panel.prompt = BrowserUI.string("Выбрать")
   panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true; panel.allowsMultipleSelection = false
   panel.directoryURL = URL(fileURLWithPath: preferences.directory, isDirectory: true)
   panel.beginSheetModal(for: window) { response in
@@ -73,19 +73,21 @@ extension BrowserModel {
   }
  }
  var body: some View {
-  Group {
+  VStack(alignment: .leading, spacing: 12) {
    if let preferences {
     HStack {
      VStack(alignment: .leading, spacing: 4) {
       Text("Сохранять файлы в папку")
-      Text(preferences.directory).font(.caption).foregroundStyle(.secondary).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+      Text(preferences.directory).font(.callout).foregroundStyle(.primary.opacity(0.78)).lineLimit(2).truncationMode(.middle).textSelection(.enabled)
      }
      Spacer(); Button("Изменить…") { chooseFolder() }.disabled(busy || !preferences.canChangeDirectory)
     }
+    Divider()
     Toggle("Всегда спрашивать, куда сохранять файлы", isOn: Binding(get: { preferences.askWhereToSave }, set: { value in Task { await apply(["askWhereToSave": value]) } })).disabled(busy || !preferences.canChangePrompt)
-    if !preferences.canChangeDirectory || !preferences.canChangePrompt { Text("Часть параметров задаёт политика или расширение.").font(.caption).foregroundStyle(.secondary) }
+     .accessibilityIdentifier("settings.downloads.prompt")
+    if !preferences.canChangeDirectory || !preferences.canChangePrompt { Text("Часть параметров задаёт политика или расширение.").font(.callout).foregroundStyle(.primary.opacity(0.78)) }
    } else if busy || !model.extensionsReady { ProgressView().controlSize(.small) }
-   if !error.isEmpty { HStack { Text(error).font(.caption).foregroundStyle(.secondary); Spacer(); Button("Повторить") { Task { await load() } } } }
+   if !error.isEmpty { HStack { Text(error).font(.callout).foregroundStyle(.primary.opacity(0.78)); Spacer(); Button("Повторить") { Task { await load() } } } }
   }.task(id: model.profile + String(model.extensionsReady)) { preferences = nil; await load() }
  }
 }

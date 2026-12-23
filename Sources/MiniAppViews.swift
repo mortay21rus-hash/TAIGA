@@ -2,6 +2,16 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
+extension MiniAppRailSheet {
+ var target: MotionTarget {
+  switch self {
+  case .manager: .manager
+  case .add: .addSite
+  case .colors: .theme
+  }
+ }
+}
+
 struct MiniAppIcon: View {
  let app: MiniApp
  @Bindable var model: BrowserModel
@@ -33,17 +43,16 @@ struct AssistantIcon: View {
 }
 struct AssistantPanelButton: View {
  let model: BrowserModel
- let onRight: Bool
  var body: some View {
   let app = model.miniApps.assistant
-  let open = (onRight ? model.rightMiniAppID : model.leftMiniAppID) == app.id
-  let size: CGFloat = onRight ? 30 : 39
+  let open = model.rightMiniAppID == app.id
   let label = "Панель \(app.title)"
-  Button { model.toggleAssistant(onRight: onRight) } label: {
-   AssistantIcon(app: app, model: model, size: onRight ? 23 : 28)
-    .frame(width: size, height: size)
+  Button { model.toggleAssistant() } label: {
+   AssistantIcon(app: app, model: model, size: 23)
+    .frame(width: 30, height: 30)
     .background(open ? Color.accentColor.opacity(0.17) : .clear, in: .rect(cornerRadius: 9))
   }.buttonStyle(.plain).help(label).accessibilityLabel(label)
+   .motionTarget(.assistant).accessibilityIdentifier("miniapps.assistant")
    .contextMenu { Button("Выбрать нейросеть…") { model.showAssistantSettings() } }
  }
 }
@@ -73,8 +82,12 @@ struct AssistantSiteForm: View {
  @State private var address = ""
  @State private var error: String?
  var body: some View {
-  TextField("Название", text: $title, prompt: Text("Мой чат"))
-  TextField("Адрес чата", text: $address, prompt: Text("https://"))
+  LabeledContent("Название") {
+   TextField("Название", text: $title, prompt: Text("Мой чат")).labelsHidden().frame(maxWidth: 350)
+  }
+  LabeledContent("Адрес чата") {
+   TextField("Адрес чата", text: $address, prompt: Text("https://")).labelsHidden().frame(maxWidth: 350)
+  }
   Button("Добавить и выбрать") {
    do {
     try model.saveMiniApps(model.miniApps.addingAssistant(title: title, url: address))
@@ -86,15 +99,24 @@ struct AssistantSiteForm: View {
 }
 struct MiniAppRail: View {
  @Bindable var model: BrowserModel
- @State private var manage = false
+ @Environment(\.colorScheme) private var scheme
+ @Environment(\.colorSchemeContrast) private var contrast
  private var websites: some View {
   VStack(spacing: 6) {
      ForEach(model.miniApps.apps) { app in
       Button { model.toggleMiniApp(app.id) } label: {
        MiniAppIcon(app: app, model: model).frame(width: 38, height: 38)
-        .background(model.activeMiniAppID == app.id ? Color.accentColor.opacity(0.17) : .clear, in: .rect(cornerRadius: 10))
+        .contentShape(.rect)
+        .overlay(alignment: .topTrailing) {
+         if model.railNoticeID == app.id {
+          Circle().fill(.red).stroke(.white, lineWidth: 1.5).frame(width: 8, height: 8).padding(3)
+         }
+        }
+        .background(model.visibleMiniAppID == app.id ? Color.accentColor.opacity(0.17) : .clear, in: .rect(cornerRadius: 10))
         .overlay(alignment: .bottomTrailing) { if model.miniAppPages[app.id]?.capturing == true { Circle().fill(.orange).frame(width: 6, height: 6).padding(4) } }
       }.buttonStyle(.plain).help(app.title).accessibilityLabel("Мини-приложение: \(app.title)")
+       .motionTarget(.site(app.id)).id(app.id)
+       .accessibilityIdentifier("miniapps.app." + app.id)
        .contextMenu {
         Button("Открыть в панели") { do { try model.openMiniApp(app.id) } catch { model.status = error.localizedDescription } }
         Button("Открыть во вкладке") { model.newTab(model.miniAppPages[app.id]?.url ?? app.url) }
@@ -107,21 +129,26 @@ struct MiniAppRail: View {
        }
      }
 
-   IconButton(symbol: "plus", label: "Добавить мини-приложение") { manage = true }
+   IconButton(symbol: "plus", label: "Добавить мини-приложение") { model.miniAppRailSheet = .add }.motionTarget(.addSite)
   }
  }
  private var tools: some View {
   VStack(spacing: 6) {
-   IconButton(symbol: "clock", label: "История") { model.historyPopoverOpen.toggle() }.modifier(HistoryPanelPresentation(model: model, enabled: model.miniApps.showRail))
-   IconButton(symbol: "star", label: "Закладки") { model.coordinator?.showBookmarks() }
-   IconButton(symbol: "arrow.down.circle", label: "Загрузки") { model.coordinator?.showDownloads() }
+   LibraryButton(model: model, section: .history, anchor: .rail)
+   LibraryButton(model: model, section: .bookmarks, anchor: .rail)
+   LibraryButton(model: model, section: .downloads, anchor: .rail)
    IconButton(symbol: "play.rectangle", label: "Перевод видео", enabled: model.current?.isNewTab == false) { model.showVideoTranslation() }
    IconButton(symbol: "camera", label: "Снимок страницы", enabled: model.current?.live == true && model.current?.isNewTab == false) { model.coordinator?.savePageScreenshot() }
-   Menu {
-    ForEach([("system", "Как в системе"), ("light", "Светлая"), ("dark", "Тёмная")], id: \.0) { value in
-     Button { model.preferences.theme = value.0; model.preferencesChanged() } label: { if model.preferences.theme == value.0 { Label(value.1, systemImage: "checkmark") } else { Text(value.1) } }
+   SpringMenu { closeMenu in
+    ForEach([BrowserTheme.system, .light, .dark], id: \.self) { theme in
+     Button { closeMenu(); model.preferences.theme = theme; model.preferencesChanged() } label: {
+      if model.preferences.theme == theme { Label(theme.title, systemImage: "checkmark") }
+      else { Text(theme.title) }
+     }
     }
-   } label: { Image(systemName: "moon").font(.system(size: 17)).frame(width: 30, height: 30) }.menuStyle(.borderlessButton).fixedSize().help("Тема TAIGA").accessibilityLabel("Тема TAIGA")
+    Divider()
+    Button("Цветовая схема…", systemImage: "paintpalette") { closeMenu(); model.miniAppRailSheet = .colors }
+   } label: { Image(systemName: "moon").foregroundStyle(model.palette(for: scheme).symbols(contrast)).font(.system(size: 17)).frame(width: 30, height: 30) }.fixedSize().accessibilityIdentifier("miniapps.theme").motionTarget(.theme).help("Тема TAIGA").accessibilityLabel("Тема TAIGA")
   }.padding(.top, 8)
  }
  var body: some View {
@@ -129,14 +156,21 @@ struct MiniAppRail: View {
    VStack(spacing: 3) {
     ScrollView(.vertical) { tools }.scrollIndicators(.hidden).frame(maxHeight: .infinity, alignment: .top)
     Divider().padding(.horizontal, 10)
-    ScrollView(.vertical) { websites }.scrollIndicators(.hidden).frame(height: min(CGFloat(model.miniApps.apps.count) * 44 + 36, max(80, geometry.size.height * 0.45)))
-    IconButton(symbol: "square.grid.2x2", label: "Настроить мини-приложения") { manage = true }
-    Divider().padding(.horizontal, 10)
-    AssistantPanelButton(model: model, onRight: false).padding(.bottom, 8)
+    ScrollViewReader { proxy in
+     ScrollView(.vertical) { websites }
+      .scrollIndicators(.hidden)
+      .onChange(of: model.railNoticeID, initial: true) { _, id in
+       if let id { proxy.scrollTo(id) }
+      }
+    }.frame(height: min(CGFloat(model.miniApps.apps.count) * 44 + 36, max(80, geometry.size.height * 0.45)))
+    IconButton(symbol: "square.grid.2x2", label: "Настроить мини-приложения") { model.miniAppRailSheet = .manager }
+     .motionTarget(.manager).accessibilityIdentifier("miniapps.manage")
+     .padding(.bottom, 8)
    }.frame(width: geometry.size.width, height: geometry.size.height)
   }
+   .background { if !model.miniApps.showRail { model.palette(for: scheme).bar.color } }
    .overlay(alignment: .trailing) { Rectangle().fill(.primary.opacity(0.08)).frame(width: 0.5) }
-   .sheet(isPresented: $manage) { MiniAppManagerView(model: model) }
+   .environment(\.browserSymbolColor, model.palette(for: scheme).symbols(contrast))
    .task(id: model.miniAppIconTaskKey) { await model.loadMiniAppIcons() }
  }
 }
@@ -153,7 +187,7 @@ struct MiniAppManagerView: View {
  }
  var body: some View {
   VStack(alignment: .leading, spacing: 14) {
-   HStack { Text("Мини-приложения").font(.title2).fontWeight(.semibold); Spacer(); Button("Готово") { dismiss() }.keyboardShortcut(.defaultAction) }
+   HStack { PanelHeading(title: "Мини-приложения", symbol: "square.grid.2x2.fill", color: .teal, compact: true); Spacer(); Button("Готово") { dismiss() }.keyboardShortcut(.defaultAction).accessibilityIdentifier("miniapps.done") }
    Toggle("Показывать панель слева", isOn: Binding(get: { model.miniApps.showRail }, set: { value in save { $0.showRail = value } }))
    AssistantPicker(model: model)
    ScrollView {
@@ -179,14 +213,14 @@ struct MiniAppManagerView: View {
       } label: { Image(systemName: "trash") }.help("Удалить из панели")
      }.padding(8).background(.primary.opacity(0.04), in: .rect(cornerRadius: 9))
     } }
-   }.frame(minHeight: 120, maxHeight: 260)
+   }.frame(minHeight: 120, maxHeight: 260).padding(8).panelSurface(radius: 16)
    Divider()
    TextField("Название", text: $title)
    TextField("Адрес сайта", text: $address)
    Button("Добавить сайт") { do { try model.saveMiniApps(model.miniApps.adding(title: title, url: address)); title = ""; address = ""; error = "" } catch { self.error = error.localizedDescription } }.disabled(title.trimmingCharacters(in: .whitespaces).isEmpty || address.trimmingCharacters(in: .whitespaces).isEmpty)
    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
    Text("Сайты используют вход выбранного профиля. Загружаются только после открытия.").font(.caption).foregroundStyle(.secondary)
-  }.padding(22).frame(width: 430).textFieldStyle(.roundedBorder)
+  }.padding(22).frame(width: 450).textFieldStyle(.roundedBorder).toggleStyle(.switch).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

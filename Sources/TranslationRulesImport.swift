@@ -12,7 +12,7 @@ struct TranslationRulesPreview: Sendable {
 
 private enum TranslationRulesImport {
  static func read(_ source: URL) throws -> (hosts: Set<String>, skipped: Int) {
-  guard source.isFileURL else { throw BrowserFailure(message: "Нужен файл настроек Яндекс Браузера.") }
+  guard source.isFileURL else { throw BrowserFailure(message: "Нужен файл настроек Preferences.") }
   let file = source.standardizedFileURL.resolvingSymlinksInPath()
   let data = try SessionImportStore.readFile(file, limit: 16 * 1024 * 1024, cancellable: true)
   guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -50,7 +50,7 @@ extension BrowserModel {
   pendingTranslationRulesImport = nil
  }
 
- func previewTranslationRules(_ source: URL = SessionImportStore.yandexPreferences) async throws -> TranslationRulesPreview {
+ func previewTranslationRules(_ source: URL) async throws -> TranslationRulesPreview {
   try ensureTranslationRulesImport()
   let owner = profile, revision = sessionImportRevision, baseline = pageTranslationExcludedSites
   let task = Task.detached(priority: .userInitiated) { try TranslationRulesImport.read(source) }
@@ -78,13 +78,7 @@ extension BrowserModel {
   try ensureTranslationRulesImport()
   switch operation {
   case "preview_translation_rules":
-   var source = SessionImportStore.yandexPreferences
-   if let path = arguments["path"] {
-    guard let path = path as? String, path.hasPrefix("/") else {
-     throw BrowserFailure(message: "Нужен абсолютный путь к файлу Preferences.")
-    }
-    source = URL(fileURLWithPath: path)
-   }
+   let source = try SessionImportStore.importSource(arguments, description: "файлу Preferences")
    cancelTranslationRulesImport()
    let request = translationRulesImportRequest
    let preview = try await previewTranslationRules(source)

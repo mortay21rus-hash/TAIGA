@@ -4,6 +4,19 @@ import UniformTypeIdentifiers
 
 /// Decode a bounded thumbnail off the main actor instead of a full camera image.
 enum WallpaperImage {
+ static func url(named name: String) -> URL? {
+  Bundle.main.url(forResource: name, withExtension: "jpg", subdirectory: "Wallpapers")
+ }
+
+ static func thumbnail(named name: String) -> CGImage? {
+  guard let url = url(named: name), let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+  return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+   kCGImageSourceCreateThumbnailFromImageAlways: true,
+   kCGImageSourceThumbnailMaxPixelSize: 360,
+   kCGImageSourceShouldCacheImmediately: true
+  ] as CFDictionary)
+ }
+
  static func prepare(_ url: URL) throws -> Data {
   guard url.isFileURL, let size = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]).fileSize,
    size > 0, size <= 30_000_000 else { throw PreferencesError(message: "Выбери локальное изображение до 30 МБ") }

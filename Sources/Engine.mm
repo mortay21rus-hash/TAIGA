@@ -9,6 +9,7 @@
 #include "InstanceLock.h"
 #include "ExternalProtocol.h"
 #include "ThreatDomains.h"
+#include "PrivacyLinks.h"
 #include "include/cef_app.h"
 #include "include/cef_application_mac.h"
 #include "include/cef_client.h"
@@ -45,6 +46,20 @@
 
 static NSString *privateSupport;
 static bool IsPrivateSession() { return privateSupport != nil; }
+
+// Resolve once, before AppKit or Chromium has cached the application locale.
+// A disposable Development profile never writes the user's language settings.
+static bool EnglishUI() {
+ static const bool english=[] {
+  NSString *suite=NSProcessInfo.processInfo.environment[@"TAIGA_DEFAULTS_SUITE"];
+  NSUserDefaults *defaults=suite.length?[[NSUserDefaults alloc] initWithSuiteName:suite]:NSUserDefaults.standardUserDefaults;
+  return [[defaults stringForKey:@"TAIGA.interfaceLanguage"] isEqualToString:@"en"] == YES;
+ }();
+ return english;
+}
+static NSString *DialogText(NSString *source) {
+ return EnglishUI()?[NSBundle.mainBundle localizedStringForKey:source value:source table:nil]:source;
+}
 // A unique, owned root contains CEF's installation metadata only. OTR request
 // contexts keep website storage in memory. Never delete an arbitrary env path.
 struct PrivateRoot {
@@ -135,6 +150,71 @@ static std::string YandexSearchResult(const std::string &address) {
      !result.host.length || CefString(&result.scheme) != "https") return {};
  auto url = CefString(&result.spec).ToString();
  return url.starts_with(YandexTLSOffer) ? std::string{} : url;
+}
+
+static std::string WebHost(const std::string& address) {
+ CefURLParts parts;
+ if (!CefParseURL(address, parts) || !parts.host.length) return {};
+ const CefString scheme(&parts.scheme);
+ if (scheme != "http" && scheme != "https") return {};
+ return CefString(&parts.host).ToString();
+}
+char *TAEngineCleanLink(const char *url) {
+ if (!url) return nullptr;
+ const std::string address(url);
+ auto cleaned = TAPrivacy::CleanLink(address, WebHost(address));
+ return cleaned ? strdup(cleaned->c_str()) : nullptr;
+}
+
+static std::mutex trackerDomainsMutex;
+static std::optional<TAThreat::Domains> trackerDomains;
+int TAEngineReplaceTrackerDomains(const char *bytes, int length) {
+ if (!bytes || length <= 0 || length > TAThreat::maximumBytes) return 0;
+ auto parsed = TAThreat::Domains::Parse(std::string_view(bytes, length), true);
+ if (!parsed) return 0;
+ std::lock_guard lock(trackerDomainsMutex);
+ trackerDomains = std::move(parsed);
+ return trackerDomains->Count();
+}
+void TAEngineClearTrackerDomains() {
+ std::lock_guard lock(trackerDomainsMutex);
+ trackerDomains.reset();
+}
+
+class PrivacyRequest final : public CefResourceRequestHandler {
+ const std::optional<std::string> destination_;
+ public:
+ explicit PrivacyRequest(std::optional<std::string> destination) : destination_(std::move(destination)) {}
+ ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>,
+                                 CefRefPtr<CefRequest> request, CefRefPtr<CefCallback>) override {
+  if (!destination_) return RV_CANCEL;
+  request->SetURL(*destination_);
+  return RV_CONTINUE;
+ }
+ IMPLEMENT_REFCOUNTING(PrivacyRequest);
+};
+
+static CefRefPtr<CefResourceRequestHandler> ProtectRequest(
+    CefRefPtr<CefRequest> request, const CefString& initiator) {
+ if (initiator.ToString().starts_with("chrome-extension://")) return nullptr;
+ const auto address = request->GetURL().ToString();
+ if (request->GetResourceType() == RT_MAIN_FRAME) {
+  if (request->GetMethod() != "GET" || address.find('?') == std::string::npos ||
+      request->GetPostData()) return nullptr;
+  auto cleaned = TAPrivacy::CleanLink(address, WebHost(address));
+  if (cleaned) return new PrivacyRequest(std::move(cleaned));
+  return nullptr;
+ }
+ const auto host = WebHost(address);
+ if (host.empty()) return nullptr;
+ {
+  std::lock_guard lock(trackerDomainsMutex);
+  if (!trackerDomains || !trackerDomains->Contains(host)) return nullptr;
+ }
+ auto owner = WebHost(request->GetFirstPartyForCookies().ToString());
+ if (owner.empty()) owner = WebHost(initiator.ToString());
+ if (owner.empty() || TAPrivacy::Domain(host, owner) || TAPrivacy::Domain(owner, host)) return nullptr;
+ return new PrivacyRequest(std::nullopt);
 }
 
 static std::mutex threatDomainsMutex;
@@ -245,6 +325,29 @@ static std::string selected;
 static bool quitting=false;
 static bool loopEnding=false;
 static std::map<int,CefRefPtr<CefBrowser>> liveBrowsers;
+static std::set<int> developerBrowsers;
+static bool developerDark=false;
+static void StyleInspectorWindow(NSWindow *window) {
+ if(![window.identifier isEqualToString:@"taiga.developer-tools"])return;
+ window.appearance=[NSAppearance appearanceNamed:developerDark?NSAppearanceNameDarkAqua:NSAppearanceNameAqua];
+ window.titlebarAppearsTransparent=YES;
+ window.backgroundColor=developerDark?[NSColor colorWithSRGBRed:0.11 green:0.14 blue:0.19 alpha:1]
+                                     :[NSColor colorWithSRGBRed:0.95 green:0.97 blue:1 alpha:1];
+}
+static void ApplyDeveloperTheme(CefRefPtr<CefFrame> frame) {
+ if(!frame||!frame->IsMain()||!frame->GetURL().ToString().starts_with("devtools://devtools/"))return;
+ StyleInspectorWindow(BrowserNativeWindow(frame->GetBrowser()));
+ const std::string theme=developerDark?"dark":"light";
+ frame->ExecuteJavaScript("document.documentElement.dataset.taigaTheme='"+theme+"';window.dispatchEvent(new Event('taiga-theme'));","",0);
+}
+void TAEngineSetDeveloperTheme(bool dark) {
+ if(developerDark==dark)return;
+ developerDark=dark;
+ for(int id:developerBrowsers) {
+  auto it=liveBrowsers.find(id);
+  if(it!=liveBrowsers.end())ApplyDeveloperTheme(it->second->GetMainFrame());
+ }
+}
 struct PopupBinding {
  std::string id,generation,profile,url,opener;
  bool transient=false,activate=true;
@@ -629,21 +732,19 @@ class Client: public CefClient, public CefLifeSpanHandler, public CefDisplayHand
   protocolSource_ = source;
   NSButton *remember = nil;
   if (!application) {
-   alert.messageText = @"Нет приложения для этой ссылки";
-   alert.informativeText = [NSString stringWithFormat:@"Для ссылок «%@:» не найдено установленное приложение.", url.scheme];
-   [alert addButtonWithTitle:@"Остаться на странице"];
+   alert.messageText = DialogText(@"Нет приложения для этой ссылки");
+   alert.informativeText = [NSString stringWithFormat:DialogText(@"Для ссылок «%@:» не найдено установленное приложение."), url.scheme];
+   [alert addButtonWithTitle:DialogText(@"Остаться на странице")];
   } else {
    NSString *name = [NSFileManager.defaultManager displayNameAtPath:application.path].stringByDeletingPathExtension;
-   alert.messageText = [NSString stringWithFormat:@"Открыть %@?", name];
+   alert.messageText = [NSString stringWithFormat:DialogText(@"Открыть %@?"), name];
    alert.informativeText = origin.length ?
-    [NSString stringWithFormat:@"Сайт %@ предлагает открыть ссылку %@: в приложении %@.", origin, url.scheme, name] :
-    [NSString stringWithFormat:@"Ссылка откроется в приложении %@.", name];
-   if ([record[@"state"] isEqual:@"imported"])
-    alert.informativeText = [alert.informativeText stringByAppendingString:@" Выбор для этого сайта перенесён из Яндекса."];
-   [alert addButtonWithTitle:@"Открыть приложение"];
-   [alert addButtonWithTitle:@"Остаться на странице"];
+    [NSString stringWithFormat:DialogText(@"Сайт %@ предлагает открыть ссылку %@: в приложении %@."), origin, url.scheme, name] :
+    [NSString stringWithFormat:DialogText(@"Ссылка откроется в приложении %@."), name];
+   [alert addButtonWithTitle:DialogText(@"Открыть приложение")];
+   [alert addButtonWithTitle:DialogText(@"Остаться на странице")];
    if (origin && AppLinksPath(ProfileFor(browser))) {
-    remember = [NSButton checkboxWithTitle:@"Запомнить это приложение для сайта" target:nil action:nullptr];
+    remember = [NSButton checkboxWithTitle:DialogText(@"Запомнить это приложение для сайта") target:nil action:nullptr];
     alert.accessoryView = remember;
    }
   }
@@ -735,14 +836,25 @@ class Client: public CefClient, public CefLifeSpanHandler, public CefDisplayHand
  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,CefRefPtr<CefFrame> frame,CefRefPtr<CefContextMenuParams> params,CefRefPtr<CefMenuModel> menu) override {
   if(!developerOwner_.empty())return;
   if(auto muted=desiredTabMuted.find(tab_);muted!=desiredTabMuted.end())browser->GetHost()->SetAudioMuted(muted->second);
-  menu->AddSeparator();menu->AddItem(MENU_ID_USER_FIRST+102,"Исследовать элемент");
+  menu->AddSeparator();menu->AddItem(MENU_ID_USER_FIRST+102,EnglishUI()?"Inspect element":"Исследовать элемент");
   const auto link=params->GetLinkUrl().ToString();NSURL *address=[NSURL URLWithString:S(link)];
   if([address.scheme.lowercaseString isEqualToString:@"https"]||[address.scheme.lowercaseString isEqualToString:@"http"])
-   menu->AddItem(MENU_ID_USER_FIRST+103,"Открыть ссылку в окне инкогнито");
+   menu->AddItem(MENU_ID_USER_FIRST+103,EnglishUI()?"Open link in incognito window":"Открыть ссылку в окне инкогнито");
+  if(TAPrivacy::CleanLink(link, WebHost(link)))
+   menu->AddItem(MENU_ID_USER_FIRST+104,EnglishUI()?"Copy clean link":"Скопировать ссылку без меток");
   if(!params->IsEditable())return;
-  menu->AddSeparator();menu->AddItem(MENU_ID_USER_FIRST+101,"Редактировать текст…");
+  menu->AddSeparator();menu->AddItem(MENU_ID_USER_FIRST+101,EnglishUI()?"Edit text…":"Редактировать текст…");
  }
  bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser,CefRefPtr<CefFrame> frame,CefRefPtr<CefContextMenuParams> params,int command,EventFlags flags) override {
+  if(command==MENU_ID_USER_FIRST+104){
+   const auto link=params->GetLinkUrl().ToString();
+   auto cleaned=TAPrivacy::CleanLink(link,WebHost(link));
+   if(cleaned){
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:S(*cleaned) forType:NSPasteboardTypeString];
+   }
+   return true;
+  }
   if(command==MENU_ID_USER_FIRST+102){TAEngineDeveloperTools(tab_.c_str(),1,params->GetXCoord(),params->GetYCoord());return true;}
   if(command==MENU_ID_USER_FIRST+103){Send(@{@"event":@"open_private_url",@"tab":S(tab_),@"url":S(params->GetLinkUrl().ToString())});return true;}
   if(command!=MENU_ID_USER_FIRST+101)return false;
@@ -839,9 +951,9 @@ class Client: public CefClient, public CefLifeSpanHandler, public CefDisplayHand
   NSAlert *alert=[[NSAlert alloc]init];unloadAlert_=alert;
   const std::string dialog=NSUUID.UUID.UUIDString.UTF8String;
   if(managed)handle->second.beforeUnload={dialog,alert,reload};
-  alert.messageText=reload?@"Перезагрузить страницу?":@"Покинуть страницу?";
-  alert.informativeText=@"Введённые данные могут не сохраниться.";alert.alertStyle=NSAlertStyleWarning;
-  [alert addButtonWithTitle:reload?@"Перезагрузить":@"Покинуть"];[alert addButtonWithTitle:@"Остаться"];
+  alert.messageText=reload?DialogText(@"Перезагрузить страницу?"):DialogText(@"Покинуть страницу?");
+  alert.informativeText=DialogText(@"Введённые данные могут не сохраниться.");alert.alertStyle=NSAlertStyleWarning;
+  [alert addButtonWithTitle:reload?DialogText(@"Перезагрузить"):DialogText(@"Покинуть")];[alert addButtonWithTitle:DialogText(@"Остаться")];
   CefRefPtr<Client> keepAlive(this);
   [alert beginSheetModalForWindow:mainNative completionHandler:^(NSModalResponse response){
    if(keepAlive->unloadAlert_==alert)keepAlive->unloadAlert_=nil;
@@ -893,7 +1005,7 @@ class Client: public CefClient, public CefLifeSpanHandler, public CefDisplayHand
    dispatch_async(dispatch_get_main_queue(),^{browser->GetHost()->CloseBrowser(true);});
    return;
   }
-  if(!developerOwner_.empty())return;
+  if(!developerOwner_.empty()){developerBrowsers.insert(browser->GetIdentifier());return;}
   Send(@{@"event":@"navigation",@"tab":S(tab_),@"phase":@"created",@"requestedURL":S(initialURL_)});
   if(tab_.rfind("external-",0)==0 || (popup_&&!tabs.count(tab_))) {
    const auto id=tab_,generation=generation_,profile=profile_,opener=opener_;const bool transient=transient_;
@@ -911,6 +1023,7 @@ class Client: public CefClient, public CefLifeSpanHandler, public CefDisplayHand
  }
  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
   CancelProtocolDialog();
+  developerBrowsers.erase(browser->GetIdentifier());
   liveBrowsers.erase(browser->GetIdentifier());
   auto it=tabs.find(tab_);if(it!=tabs.end()&&it->second.generation==generation_){desiredTabMuted.erase(tab_);tabs.erase(it);}
   Send(@{@"event":@"closed",@"tab":S(tab_)});
@@ -957,6 +1070,7 @@ class Client: public CefClient, public CefLifeSpanHandler, public CefDisplayHand
   if(frame->IsMain())Send(@{@"event":@"navigation",@"tab":S(tab_),@"phase":@"document"});
  }
  void OnLoadEnd(CefRefPtr<CefBrowser>,CefRefPtr<CefFrame> frame,int status) override {
+  if(!developerOwner_.empty()){ApplyDeveloperTheme(frame);return;}
   if(frame->IsMain())Send(@{@"event":@"navigation",@"tab":S(tab_),@"phase":@"committed",@"url":S(frame->GetURL().ToString()),@"httpStatus":@(status)});
  }
  bool CanDownload(CefRefPtr<CefBrowser>,const CefString &url,const CefString &) override {
@@ -1019,6 +1133,20 @@ class BrowserDelegate:public CefBrowserViewDelegate {
  bool OnPopupBrowserViewCreated(CefRefPtr<CefBrowserView>,CefRefPtr<CefBrowserView>,bool) override;
  IMPLEMENT_REFCOUNTING(BrowserDelegate);
 };
+static void ConfigureEmbeddedWindow(NSWindow *native) {
+ native.titleVisibility=NSWindowTitleHidden;
+ native.titlebarAppearsTransparent=YES;
+ native.hasShadow=NO;
+ native.styleMask=NSWindowStyleMaskBorderless;
+ native.movable=NO;
+ // CEF can detach a hidden child. When Show orders it back into the fullscreen
+ // Space, AppKit must not start a separate transition on its borderless frame.
+ auto behavior=native.collectionBehavior;
+ behavior &= ~(NSWindowCollectionBehaviorPrimary | NSWindowCollectionBehaviorFullScreenPrimary |
+               NSWindowCollectionBehaviorFullScreenNone);
+ native.collectionBehavior=behavior | NSWindowCollectionBehaviorFullScreenAuxiliary;
+ [mainNative addChildWindow:native ordered:NSWindowAbove];
+}
 class WindowDelegate:public CefWindowDelegate {
  std::string tab_;
  public:explicit WindowDelegate(std::string tab):tab_(tab){}
@@ -1033,9 +1161,7 @@ class WindowDelegate:public CefWindowDelegate {
    it->second.awaitingFirstShow=true;
   }
   it->second.window=window;window->AddChildView(it->second.view);window->SetToFillLayout();
-  native.titleVisibility=NSWindowTitleHidden;native.titlebarAppearsTransparent=YES;
-  native.hasShadow=NO;native.styleMask=NSWindowStyleMaskBorderless;native.movable=NO;
-  [mainNative addChildWindow:native ordered:NSWindowAbove];
+  ConfigureEmbeddedWindow(native);
   if(it->second.closeRequested){window->Hide();if(auto browser=it->second.view->GetBrowser())browser->GetHost()->CloseBrowser(false);}
   else if(tab_==selected&&!EmbeddedSurfacesHidden())window->Show();else window->Hide();
   if(!it->second.closeRequested) {
@@ -1059,11 +1185,16 @@ class DeveloperWindowDelegate: public CefWindowDelegate {
  public:
  explicit DeveloperWindowDelegate(CefRefPtr<CefBrowserView> view):view_(view){}
  void OnWindowCreated(CefRefPtr<CefWindow> window) override {
-  window->SetTitle("Инструменты разработчика · TAIGA");
+  window->SetTitle(EnglishUI()?"Developer Tools · TAIGA":"Инструменты разработчика · TAIGA");
   window->SetToFillLayout();window->AddChildView(view_);
   NSView *handle=(__bridge NSView*)window->GetWindowHandle();
   handle.window.identifier=@"taiga.developer-tools";
-  handle.window.appearance=mainNative.appearance;
+  StyleInspectorWindow(handle.window);
+  if(NSScreen *screen=mainNative.screen) {
+   NSRect visible=screen.visibleFrame;
+   CGFloat w=MIN(1100,visible.size.width-32),h=MIN(760,visible.size.height-32);
+   [handle.window setFrame:NSMakeRect(round(NSMidX(visible)-w/2),round(NSMidY(visible)-h/2),w,h) display:NO];
+  }
   window->Show();view_->RequestFocus();
  }
  void OnWindowDestroyed(CefRefPtr<CefWindow>) override {view_=nullptr;}
@@ -1098,7 +1229,7 @@ static void AdoptExistingBrowser(CefRefPtr<CefBrowser> browser,std::string id,st
  NSWindow *native=handle.window;const bool activate=native.isKeyWindow;
  const bool embedded=!view&&EngineFeature(@"nativeExtensionWindows");
  tabs[id]={view,nullptr,window,generation,false,view?nullptr:browser,false,embedded};
- if((window||embedded)&&native){native.titleVisibility=NSWindowTitleHidden;native.titlebarAppearsTransparent=YES;native.hasShadow=NO;native.styleMask=NSWindowStyleMaskBorderless;native.movable=NO;[mainNative addChildWindow:native ordered:NSWindowAbove];}
+ if((window||embedded)&&native)ConfigureEmbeddedWindow(native);
  if(EmbeddedSurfacesHidden()){
   if(window)window->Hide();
   else if(embedded)[native orderOut:nil];
@@ -1113,7 +1244,8 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
  public: CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
  void OnRegisterCustomPreferences(cef_preferences_type_t type,CefRawPtr<CefPreferenceRegistrar> registrar) override {
   if (type != CEF_PREFERENCES_TYPE_REQUEST_CONTEXT) return;
-  RegisterNationalTLSRoot(registrar);
+  // Only install this additional root in engines enforcing the DNS scope.
+  if (EngineFeature(@"sitePrivacy")) RegisterNationalTLSRoot(registrar);
   if(EngineFeature(@"sessionStorageRestore")) {
    auto value=CefValue::Create();value->SetDictionary(CefDictionaryValue::Create());
    registrar->AddPreference(SessionStoragePreference,value);
@@ -1122,7 +1254,7 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
  CefRefPtr<CefResourceBundleHandler> GetResourceBundleHandler() override { return this; }
  bool GetLocalizedString(int stringID,CefString &value) override {
   static NSDictionary *strings;static dispatch_once_t once;
-  dispatch_once(&once,^{NSData *data=[NSData dataWithContentsOfFile:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"branding-ru.json"]];id object=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;strings=[object isKindOfClass:NSDictionary.class]?object:@{};});
+  dispatch_once(&once,^{NSData *data=[NSData dataWithContentsOfFile:[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:EnglishUI()?@"branding-en.json":@"branding-ru.json"]];id object=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:nil]:nil;strings=[object isKindOfClass:NSDictionary.class]?object:@{};});
   NSString *text=strings[[@(stringID) stringValue]];if(![text isKindOfClass:NSString.class])return false;
   value=text.UTF8String;return true;
  }
@@ -1130,12 +1262,32 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
   // The pinned GRIT extensions resource range. Build-time checks verify both
   // entries against the SDK before shipping any replacement.
   constexpr int managerHTML = 18700, managerScript = 18701;
+  // These IDs and the module templates are checked against the pinned SDK
+  // by devtools_resources.py. The payload must outlive the resource request.
+  constexpr int toolsI18n=52477, toolsSettings=53018, toolsTheme=53016;
+  if(resourceID==toolsI18n||resourceID==toolsSettings||resourceID==toolsTheme) {
+   static NSData *localeModule,*settingsModule,*themeModule;
+   static dispatch_once_t toolsOnce;
+   dispatch_once(&toolsOnce,^{
+    NSString *dir=[NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"DevTools"];
+    NSString *source=[NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"i18n.js"]
+                                              encoding:NSUTF8StringEncoding error:nil];
+    localeModule=[[source stringByReplacingOccurrencesOfString:@"__TAIGA_LOCALE__"
+                         withString:EnglishUI()?@"en-US":@"ru"] dataUsingEncoding:NSUTF8StringEncoding];
+    settingsModule=[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"settings.js"]];
+    themeModule=[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"theme.js"]];
+   });
+   NSData *module=resourceID==toolsI18n?localeModule:resourceID==toolsTheme?themeModule:settingsModule;
+   if(!module.length)return false;
+   data=const_cast<void *>(module.bytes);size=module.length;
+   return true;
+  }
   if(resourceID != managerHTML && resourceID != managerScript) return false;
   static NSData *html, *script;
   static dispatch_once_t once;
   dispatch_once(&once,^{
    NSString *directory = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@"ExtensionManager"];
-   html = [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:@"extensions.html"]];
+   html = [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:EnglishUI()?@"extensions-en.html":@"extensions.html"]];
    script = [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:@"extensions.js"]];
   });
   NSData *resource = resourceID == managerHTML ? html : script;
@@ -1147,9 +1299,23 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
  bool GetDataResourceForScale(int,ScaleFactor,void *&,size_t &) override { return false; }
  CefRefPtr<CefClient> GetDefaultClient() override { return new Client("external-"+std::string(NSUUID.UUID.UUIDString.UTF8String),NSUUID.UUID.UUIDString.UTF8String); }
  void OnContextInitialized() override {
-  mainNative=[[NSWindow alloc]initWithContentRect:NSMakeRect(120,130,1360,860) styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
+  NSRect initialFrame=NSMakeRect(120,130,1360,860);
+  // Place isolated QA windows on the laptop before AppKit first orders them.
+  if(IsIsolatedMaintenanceLaunch()) {
+   for(NSScreen *screen in NSScreen.screens) {
+    CGDirectDisplayID display=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if(!CGDisplayIsBuiltin(display))continue;
+    NSRect area=screen.visibleFrame;
+    CGFloat width=std::min<CGFloat>(1200,NSWidth(area)-40),height=std::min<CGFloat>(760,NSHeight(area)-40);
+    initialFrame=NSMakeRect(floor(NSMidX(area)-width/2),floor(NSMidY(area)-height/2),width,height);
+    break;
+   }
+  }
+  mainNative=[[NSWindow alloc]initWithContentRect:initialFrame styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable|NSWindowStyleMaskFullSizeContentView backing:NSBackingStoreBuffered defer:NO];
   mainNative.title=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"]?:@"TAIGA";mainNative.titleVisibility=NSWindowTitleHidden;mainNative.titlebarAppearsTransparent=YES;mainNative.minSize=NSMakeSize(760,540);
-  if(!IsIsolatedMaintenanceLaunch()) {
+  if(IsIsolatedMaintenanceLaunch()) {
+   [mainNative setFrame:initialFrame display:NO];
+  } else {
    [mainNative setFrameUsingName:@"TAIGA Main Window"];
    [mainNative setFrameAutosaveName:@"TAIGA Main Window"];
   }
@@ -1164,6 +1330,10 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
  }
  void OnBeforeCommandLineProcessing(const CefString &process,CefRefPtr<CefCommandLine> cmd) override {
   if(process.empty()) {
+   // Private pages follow Chromium's native theme directly. AppKit owns TAIGA's theme.
+   cmd->AppendSwitchWithValue("lang",EnglishUI()?"en-US":"ru");
+   cmd->RemoveSwitch("force-dark-mode");
+   cmd->AppendSwitch("force-light-mode");
    if(IsPrivateSession()) { cmd->AppendSwitch("disable-extensions");cmd->AppendSwitchWithValue("password-store","basic"); }
    if(EngineFeature(@"nativeExtensionWindows"))cmd->AppendSwitch("taiga-native-browser-chrome");
    if(EngineFeature(@"nativeExtensionNetwork"))cmd->AppendSwitch("taiga-extension-network");
@@ -1200,6 +1370,8 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
    std::string eviction="NotifyCompositorOfWindowVisibilityOnMacOs,VizBufferQueueDiscardOnVisibilityChange";
    const bool hiddenWindowSurfaceEviction=EngineFeature(@"hiddenWindowSurfaceEviction");
    if(hiddenWindowSurfaceEviction)eviction+=",HideDelegatedFrameHostMac";
+   if(EngineFeature(@"sitePrivacy"))
+    eviction+=",GlobalPrivacyControlForce,LocalNetworkAccessChecks,LocalNetworkAccessChecksWebRTC,LocalNetworkAccessChecksWebSockets,LocalNetworkAccessChecksWebTransport,ReduceAcceptLanguage";
    if(EngineFeature(@"googleServicePrivacy"))
     eviction+=",LocationProviderManager:LocationProviderManagerMode/PlatformOnly";
    cmd->AppendSwitchWithValue("enable-features",enabled.empty()?eviction:enabled+","+eviction);
@@ -1216,7 +1388,7 @@ class App:public CefApp,public CefBrowserProcessHandler,public CefResourceBundle
     features+="AimEnabled,AimServerEligibilityEnabled";
    }
    // Use the system clock for certificate checks without querying the browser's time service.
-   cmd->AppendSwitchWithValue("disable-features",features+",MediaRouter,OptimizationHints,AutofillServerCommunication,NetworkTimeServiceQuerying");
+   cmd->AppendSwitchWithValue("disable-features",features+",WebContentsForceDark,MediaRouter,OptimizationHints,AutofillServerCommunication,NetworkTimeServiceQuerying");
    if(IsPrivateSession()||(EngineFeature(@"browserProtocolControl")&&EngineFeature(@"persistentExtensions")))return;
    NSString *support=SupportDirectory();
    NSData *data=[NSData dataWithContentsOfFile:[support stringByAppendingPathComponent:@"extensions.json"]];
@@ -1420,11 +1592,15 @@ class ContextHandler:public CefRequestContextHandler {
  std::string profile_;
  public: explicit ContextHandler(std::string profile):profile_(profile){}
  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
-   CefRefPtr<CefBrowser>,CefRefPtr<CefFrame>,CefRefPtr<CefRequest>,
-   bool,bool isDownload,const CefString &,bool &) override {
-  return isDownload?new DownloadThreatGuard(profile_):nullptr;
+   CefRefPtr<CefBrowser>,CefRefPtr<CefFrame>,CefRefPtr<CefRequest> request,
+   bool,bool isDownload,const CefString &initiator,bool &) override {
+  if (isDownload) return new DownloadThreatGuard(profile_);
+  return ProtectRequest(request, initiator);
  }
  void OnRequestContextInitialized(CefRefPtr<CefRequestContext> context) override {
+  // An explicit dark profile overrides the native theme, including in client hints.
+  if(!IsPrivateSession()&&context->GetChromeColorSchemeMode()==CEF_COLOR_VARIANT_DARK)
+   context->SetChromeColorScheme(CEF_COLOR_VARIANT_LIGHT,context->GetChromeColorSchemeColor());
   if(EngineFeature(@"sessionStorageRestore")) {
    auto desired=savedStorageTabs.find(profile_);
    if(desired!=savedStorageTabs.end()&&!ApplyStorageTabs(context,desired->second))
@@ -1880,6 +2056,10 @@ int main(int argc,char **argv) {
  SecKeychainSetUserInteractionAllowed(false);
  #pragma clang diagnostic pop
  @autoreleasepool {
+  NSUserDefaults *defaults=NSUserDefaults.standardUserDefaults;
+  NSMutableDictionary *arguments=[[defaults volatileDomainForName:NSArgumentDomain] mutableCopy];
+  arguments[@"AppleLanguages"]=@[EnglishUI()?@"en":@"ru"];
+  [defaults setVolatileDomain:arguments forName:NSArgumentDomain];
   // Isolated native tests own their session data and must not reuse AppKit's
   // bundle-wide crash history from another disposable run. This documented
   // AppKit test default is transient and never changes normal browser launches.
@@ -1910,6 +2090,9 @@ int main(int argc,char **argv) {
   applicationDelegate=[TAAppDelegate new];NSApp.delegate=applicationDelegate;
   CefSettings settings; settings.no_sandbox=false; settings.log_severity=LOGSEVERITY_WARNING;
   settings.windowless_rendering_enabled=true;
+  // The offscreen translator enables windowless rendering globally. A zero
+  // default can leave the document canvas transparent before CEF binds a view.
+  settings.background_color=CefColorSetARGB(255,255,255,255);
   NSString *root=[SupportDirectory() stringByAppendingPathComponent:@"Chromium"];
   [[NSFileManager defaultManager] createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
   // CEF resolves symlinks only for paths that already exist. Derive new
@@ -1923,7 +2106,7 @@ int main(int argc,char **argv) {
   CefString(&settings.root_cache_path)=engineRoot.UTF8String;
   if(!IsPrivateSession())CefString(&settings.cache_path)=[[engineRoot stringByAppendingPathComponent:@"personal"] UTF8String];
   CefString(&settings.log_file)=[[engineRoot stringByAppendingPathComponent:@"engine.log"] UTF8String];
-  CefString(&settings.locale)="ru";
+  CefString(&settings.locale)=EnglishUI()?"en-US":"ru";
   settings.persist_session_cookies=!IsPrivateSession();
   NSString *identity=NSBundle.mainBundle.bundleIdentifier?:@"app.taiga.browser";
   if(!IsPrivateSession()) {

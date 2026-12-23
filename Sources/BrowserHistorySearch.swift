@@ -14,7 +14,7 @@ struct BrowserHistoryEntry: Decodable, Equatable, Identifiable, Sendable {
  enum CodingKeys: String, CodingKey { case url, title, lastVisitTime, dayLabel, removals }
  var id: String { url + "\0" + (lastVisitTime.map { String($0) } ?? "") }
  var date: Date? { lastVisitTime.map { Date(timeIntervalSince1970: $0 / 1000) } }
- var displayDay: String { if let dayLabel, !dayLabel.isEmpty { return dayLabel }; return "Недавние посещения" }
+ var displayDay: String { if let dayLabel, !dayLabel.isEmpty { return dayLabel }; return BrowserUI.string("Недавние посещения") }
  var controlRow: [String: Any] {
   var result: [String: Any] = ["url": url, "title": title, "removalID": removalID]
   if let lastVisitTime { result["lastVisitTime"] = lastVisitTime }

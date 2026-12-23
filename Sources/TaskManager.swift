@@ -15,7 +15,7 @@ struct BrowserTask: Decodable, Identifiable {
  var category: String {
   switch type { case 1: "Браузер"; case 2: "Графика"; case 4: "Служебный процесс"; case 5: "Страница"; case 6: "Расширение"; case 10, 11, 12: "Фоновая задача"; default: "Процесс" }
  }
- static func bytes(_ value: Int64) -> String { value < 0 ? "-" : ByteCountFormatter.string(fromByteCount: value, countStyle: .memory) }
+ static func bytes(_ value: Int64) -> String { value < 0 ? "-" : value.formatted(.byteCount(style: .memory, spellsOutZero: false)) }
 }
 
 @MainActor @Observable final class TaskManagerState {
@@ -54,13 +54,15 @@ struct BrowserTask: Decodable, Identifiable {
  func show() {
   guard let model else { return }
   if window == nil {
-   let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 520), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-   panel.title = "Диспетчер задач TAIGA"; panel.identifier = .init("taiga.task-manager")
-   panel.minSize = NSSize(width: 650, height: 380); panel.isReleasedWhenClosed = false; panel.delegate = self
-   panel.contentView = NSHostingView(rootView: TaskManagerView(state: state, model: model)); panel.center(); window = panel
+   let panel = NSWindow.browserPanel(title: "Диспетчер задач TAIGA", size: .init(width: 920, height: 590), on: model.coordinator?.window.screen)
+   panel.identifier = .init("taiga.task-manager")
+   panel.minSize = NSSize(width: 650, height: 380)
+   panel.delegate = self
+   panel.contentView = NSHostingView(rootView: TaskManagerView(state: state, model: model))
+   window = panel
   }
   if window?.isVisible != true { state.start() }
-  window?.appearance = model.coordinator?.window.appearance; window?.makeKeyAndOrderFront(nil)
+  window?.appearance = model.coordinator?.window.appearance; window?.showBrowserPanel()
  }
  func close() { window?.close(); state.stop() }
  func windowWillClose(_ notification: Notification) { state.stop() }
@@ -81,15 +83,23 @@ private struct TaskManagerView: View {
  @State private var endingTitle = ""
  private var rows: [BrowserTask] { state.tasks.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.category.localizedCaseInsensitiveContains(query) }.sorted(using: sort) }
  var body: some View {
-  VStack(spacing: 0) {
-   HStack { TextField("Найти процесс", text: $query).textFieldStyle(.roundedBorder).frame(maxWidth: 320); Spacer(); Text("Задач: \(state.tasks.count)").font(.callout).foregroundStyle(.secondary) }.padding(14)
-   Table(rows, selection: $state.selected, sortOrder: $sort) {
-    TableColumn("Задача", value: \.title) { task in VStack(alignment: .leading, spacing: 3) { Text(task.title).lineLimit(1); Text(task.category).font(.caption).foregroundStyle(.secondary) } }.width(min: 220, ideal: 350)
+  let results = rows
+  VStack(spacing: 16) {
+   HStack(spacing: 12) {
+    PanelHeading(title: "Диспетчер задач", symbol: "waveform.path.ecg", color: .teal)
+    Text("\(results.count) из \(state.tasks.count)").monospacedDigit().foregroundStyle(.secondary)
+    Spacer(minLength: 0)
+    PanelSearchField(title: "Найти процесс", text: $query).frame(maxWidth: 260)
+     .accessibilityIdentifier("tasks.search")
+   }
+   Table(results, selection: $state.selected, sortOrder: $sort) {
+    TableColumn("Задача", value: \.title) { task in VStack(alignment: .leading, spacing: 3) { Text(task.title).fontWeight(.medium).lineLimit(1); Text(BrowserUI.string(task.category)).font(.caption).foregroundStyle(.secondary) } }.width(min: 220, ideal: 350)
     TableColumn("CPU", value: \.cpu) { task in Text(task.cpu.formatted(.number.precision(.fractionLength(1))) + "%").monospacedDigit() }.width(80)
     TableColumn("Память", value: \.memory) { task in Text(BrowserTask.bytes(task.memory)).monospacedDigit() }.width(110)
     TableColumn("GPU", value: \.gpuMemory) { task in Text(BrowserTask.bytes(task.gpuMemory)).monospacedDigit() }.width(110)
    }
-   Divider()
+   .scrollContentBackground(.hidden)
+   .clipShape(.rect(cornerRadius: 20)).panelSurface(radius: 20)
    HStack {
     VStack(alignment: .leading, spacing: 4) {
      Text(state.error.isEmpty ? "Несколько задач могут использовать память одного процесса." : state.error).font(.caption).foregroundStyle(state.error.isEmpty ? Color.secondary : Color.red)
@@ -98,8 +108,9 @@ private struct TaskManagerView: View {
     Spacer()
     Button("Открыть вкладку") { if let id = state.current?.tabID { model.select(id); model.coordinator?.window.makeKeyAndOrderFront(nil) } }.disabled(state.current?.tabID.flatMap { id in model.tabs.first { $0.id == id } } == nil)
     Button("Завершить процесс", role: .destructive) { endingTask = state.current?.id; endingTitle = String((state.current?.title ?? "").prefix(120)); confirmEnd = true }.disabled(state.current?.killable != true)
-   }.padding(14)
+   }.buttonStyle(.glass).padding(.horizontal, 5)
   }
+  .panelWindowContent()
   .confirmationDialog("Завершить выбранный процесс?", isPresented: $confirmEnd, titleVisibility: .visible) {
    Button("Завершить процесс", role: .destructive) { if let id = endingTask { state.endTask(id) } }
    Button("Отмена", role: .cancel) {}

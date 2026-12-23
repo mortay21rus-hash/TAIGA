@@ -32,6 +32,10 @@ xcrun swiftc "${SWIFT_PATHS[@]}" -parse-as-library -O -target arm64-apple-macosx
 xcrun swiftc "${SWIFT_PATHS[@]}" -parse-as-library -O -target arm64-apple-macosx26.0 "$SRC/Sources/Lifecycle.swift" "$SRC/Sources/MemoryPolicy.swift" "$SRC/Sources/Core.swift" "$SRC/Sources/SessionImport.swift" "$SRC/Sources/HistoryImport.swift" "$SRC/Sources/FaviconImage.swift" "$SRC/NativeHelpers/SessionStorageBindings.swift" -o "$BUILD/TAIGA Session Codec"
 xcrun swiftc "${SWIFT_PATHS[@]}" -parse-as-library -O -target arm64-apple-macosx26.0 "$SRC/NativeHelpers/WindowActivation.swift" -o "$BUILD/TAIGA Activation"
 SWIFT=("$SRC"/Sources/*.swift)
+if [[ "${TAIGA_TEST_START_INPUT:-0}" == 1 ]]; then
+  [[ "${TAIGA_BUNDLE_ID:-}" == app.taiga.browser.dev ]] || { echo "Start-page input tests require Development." >&2; exit 1; }
+  SWIFT+=(-D TAIGA_TEST_START_INPUT "$SRC/Tests/fixtures/StartInteractionInput.swift")
+fi
 xcrun swiftc "${SWIFT_PATHS[@]}" -parse-as-library -O -target arm64-apple-macosx26.0 -import-objc-header "$SRC/Sources/Engine.h" "${SWIFT[@]}" "$BUILD/Engine.o" "$BUILD/KeychainUpdate.o" "$WRAPPER" -o "$APP/Contents/MacOS/TAIGA" -Xlinker -rpath -Xlinker /usr/lib/swift -lc++ -framework Cocoa -framework Security -framework AudioToolbox
 # A different SDK may switch between flat and versioned framework layouts.
 # Merging them leaves stale files/symlinks and creates an unsigned ambiguous bundle.

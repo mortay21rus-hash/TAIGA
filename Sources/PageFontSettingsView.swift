@@ -5,7 +5,8 @@ enum PageFontKey: String, CaseIterable, Identifiable, Sendable {
  case defaultFontSize, fixedFontSize, minimumFontSize
  var id: Self { self }
  var range: ClosedRange<Int> { self == .minimumFontSize ? 0...24 : 10...32 }
- var title: String {
+ var title: String { BrowserUI.string(sourceTitle) }
+ private var sourceTitle: String {
   switch self { case .defaultFontSize: "Обычный текст"; case .fixedFontSize: "Моноширинный текст"; case .minimumFontSize: "Минимальный размер" }
  }
 }
@@ -50,7 +51,7 @@ extension BrowserModel {
    if let preferences {
     ForEach(PageFontKey.allCases) { key in
      Stepper(value: Binding(get: { preferences[key] }, set: { set(key, $0) }), in: key.range) {
-      LabeledContent(key.title, value: key == .minimumFontSize && preferences[key] == 0 ? "Без ограничения" : String(preferences[key]))
+      LabeledContent(key.title, value: key == .minimumFontSize && preferences[key] == 0 ? BrowserUI.string("Без ограничения") : String(preferences[key]))
      }.disabled(preferences.modifiable[key.rawValue] != true)
     }
    }

@@ -80,7 +80,7 @@ private final class AddressSuggestionsPanel: NSPanel {
    return seen.insert(key?.string ?? item.url).inserted
   }.prefix(8).map { $0 }
   selection = previous.flatMap { id in rows.firstIndex(where: { $0.id == id }) } ?? -1
-  if rows.isEmpty { panel?.orderOut(nil) } else { show() }
+  if rows.isEmpty { hide() } else { show() }
  }
  func move(_ amount: Int) {
   guard !rows.isEmpty else { return }
@@ -95,9 +95,15 @@ private final class AddressSuggestionsPanel: NSPanel {
   else { model.navigate(choice?.url ?? text); model.select(model.selected) }
  }
  func cancel() { dismiss(); if let model { model.select(model.selected) } }
+ private func hide() {
+  guard let panel, panel.isVisible else { return }
+  BrowserMotion.dismiss(panel, to: anchor)
+  panel.orderOut(nil)
+ }
  func dismiss() {
+  hide()
   queryTask?.cancel(); queryTask = nil; rows = []; selection = -1
-  if let panel { panel.parent?.removeChildWindow(panel); panel.orderOut(nil); panel.contentView = nil; panel.close() }
+  if let panel { panel.parent?.removeChildWindow(panel); panel.contentView = nil; panel.close() }
   panel = nil
  }
  private func show() {
@@ -114,9 +120,11 @@ private final class AddressSuggestionsPanel: NSPanel {
    value.contentView = effect; panel = value
   }
   guard let panel else { return }
+  let opening = !panel.isVisible
   panel.appearance = parent.appearance
   if panel.parent !== parent { panel.parent?.removeChildWindow(panel); parent.addChildWindow(panel, ordered: .above) }
   position(); panel.orderFront(nil)
+  if opening { BrowserMotion.present(panel, from: anchor) }
  }
  private func position() {
   guard let anchor, let window = anchor.window, let panel else { return }

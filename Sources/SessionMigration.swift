@@ -40,11 +40,7 @@ extension BrowserModel {
            "sessionStoreError": sessionStoreError ?? "", "history": historyImportControlStatus] as [String: Any]
   case "preview_tabs", "preview_closed_tabs":
    let kind: SessionImportKind = operation == "preview_closed_tabs" ? .closed : .open
-   let source: URL
-   if let path = arguments["path"] {
-    guard let path = path as? String, path.hasPrefix("/") else { throw BrowserFailure(message: "Нужен абсолютный путь к файлу вкладок или папке Sessions") }
-    source = URL(fileURLWithPath: path)
-   } else { source = SessionImportStore.yandexSessions }
+   let source = try SessionImportStore.importSource(arguments, description: "файлу вкладок или папке Sessions")
    let request = UUID(); sessionImportRequest = request; pendingSessionImport = nil
    let preview = try await previewSessionImport(source, kind: kind)
    guard sessionImportRequest == request else { throw CancellationError() }

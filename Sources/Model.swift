@@ -52,7 +52,7 @@ import NaturalLanguage
  @ObservationIgnored var navigationCheckpointPending = false
  init(_ saved: SavedTab) {
   let address = BrowserAddress.canonicalTabURL(saved.url)
-  id = saved.id; url = address; title = address == "taiga://newtab" ? "Новая вкладка" : saved.title; pinned = saved.pinned
+  id = saved.id; url = address; title = address == "taiga://newtab" ? BrowserUI.string("Новая вкладка") : saved.title; pinned = saved.pinned
   groupID = saved.groupID
   muted = saved.muted ?? false
   restorePosition = saved.scroll; faviconData = saved.favicon; favicon = saved.favicon.flatMap(NSImage.init(data:))
@@ -60,7 +60,7 @@ import NaturalLanguage
  }
  var saved: SavedTab {
   let address = restorationURL ?? url
-  return .init(id: id, url: address, title: restorationURL == "taiga://newtab" ? "Новая вкладка" : title,
+  return .init(id: id, url: address, title: restorationURL == "taiga://newtab" ? BrowserUI.string("Новая вкладка") : title,
                pinned: pinned, scroll: restorePosition, favicon: faviconData,
                navigationTrail: navigationTrail?.matches(address) == true ? navigationTrail : nil, groupID: groupID, muted: muted ? true : nil)
  }
@@ -105,15 +105,32 @@ struct Download: Codable, Identifiable {
 }
 struct BrowserFailure: LocalizedError { let message: String; var errorDescription: String? { message } }
 
+enum LibrarySection: String {
+ case downloads, history, bookmarks
+}
+
+enum MiniAppRailSheet: Identifiable {
+ case manager, add, colors
+ var id: Self { self }
+}
+
+struct LibraryPopover: Equatable {
+ enum Anchor: String { case rail, toolbar }
+ let section: LibrarySection
+ let anchor: Anchor
+}
+
 @MainActor @Observable final class BrowserModel {
  static let profiles = AppConfiguration.isPrivate ? [("agent", "Инкогнито")] : AppConfiguration.isDedicatedAgent
   ? [("agent", "Агент")]
   : [("personal", "Личный"), ("work", "Работа"), ("agent", "Агент")]
  let directory: URL
  let engine: EngineCapabilities
+ @ObservationIgnored lazy var trackerProtection = ThreatProtection(directory: directory, kind: .trackers)
  @ObservationIgnored lazy var threatProtection = ThreatProtection(directory: directory)
  var startPageVisible = false
  var startPageDarkInk = false
+ var startPageWallpaper: CGImage?
  var startTiles: [StartTile]?
  var startTileStoreError: String?
  @ObservationIgnored var pendingStartTileImport: StartTilePreview?
@@ -133,6 +150,7 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
  var tabGroups: [BrowserTabGroup] = []
  var activeGroup: String?
  @ObservationIgnored lazy var historySearch = BrowserHistorySearch(model: self)
+ var previewTheme: BrowserTheme?
  var preferences = Preferences(); var bookmarks: [Bookmark] = []
  var bookmarkFavicons: [String: NSImage] = [:]
  var addressShortcuts: [AddressShortcut] = []
@@ -182,6 +200,10 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
  var chatInMiniApp = false
  var miniAppIcons: [String: NSImage] = [:]
  @ObservationIgnored var miniAppIconRevision = UUID()
+ @ObservationIgnored var miniAppBaseIcons: [BrowserInstance: Data] = [:]
+ @ObservationIgnored var railNoticeTimeout: Task<Void, Never>?
+ var railNoticeID: String?
+ var miniAppRailSheet: MiniAppRailSheet?
  var focusedAuxiliary: BrowserInstance?
  var chatPageURL = AppConfiguration.chatGPTURL
  @ObservationIgnored var chatVoiceAfterBootstrap = false
@@ -191,7 +213,20 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
  @ObservationIgnored var chatVoiceRequest = UUID()
  var status = ""; var agentActive = false; var translating = false
  var recognizingPageText = false
- var historyPopoverOpen = false
+ var library: LibraryPopover?
+ func showLibrary(_ section: LibrarySection, from anchor: LibraryPopover.Anchor? = nil) {
+  guard !isTransitioning, !closing, nativeSheet == nil, coordinator?.hasAttachedSheet != true else { return }
+  if settingsWindow?.isVisible == true {
+   settingsWindow?.hideBrowserPanel()
+   coordinator?.window.makeKeyAndOrderFront(nil)
+  }
+  coordinator?.endPageFullscreen()
+  tabHistoryPopoverOpen = false
+  mediaPopoverOpen = false
+  let preferred = anchor ?? (section == .bookmarks ? .rail : .toolbar)
+  library = LibraryPopover(section: section, anchor: miniAppRailVisible ? preferred : .toolbar)
+ }
+ func dismissLibrary() { library = nil }
  var tabHistoryPopoverOpen = false
  var mediaPopoverOpen = false
  @ObservationIgnored var mediaReferences: [String: BrowserMediaReference] = [:]
@@ -275,9 +310,11 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   pendingExternalURLs = pending.compactMap { BrowserAddress.external($0)?.absoluteString }
  }
  var current: BrowserTab? { tabs.first { $0.id == selected } }
- var profileTitle: String { Self.profiles.first { $0.0 == profile }?.1 ?? "Личный" }
- var tabItemWidths: [Double] { [34] + ordered.map { $0.pinned ? 34 : 154 } + [28] }
- var chromeHeight: Double { preferences.sidebar ? 80 + (preferences.showBookmarks ? 24 : 0) : CompactChrome.height(width: windowWidth, itemWidths: tabItemWidths, bookmarks: preferences.showBookmarks) }
+ var profileTitle: String { BrowserUI.string(Self.profiles.first { $0.0 == profile }?.1 ?? "Личный") }
+ var chromeHeight: Double {
+  let tabsHeight = preferences.sidebar ? 36 : TabStrip(width: windowWidth, count: ordered.count).visibleHeight
+  return tabsHeight + 44 + (preferences.showBookmarks ? 24 : 0)
+ }
  var allOrdered: [BrowserTab] { tabs.filter(\.pinned) + tabs.filter { !$0.pinned } }
  var ordered: [BrowserTab] { tabs.filter(\.pinned) + tabs.filter { !$0.pinned && $0.groupID == activeGroup } }
  func read<T: Decodable>(_ name: String) -> T? { guard let data = try? Data(contentsOf: directory.appendingPathComponent(name)) else { return nil }; return try? JSONDecoder().decode(T.self, from: data) }
@@ -359,12 +396,13 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   address = current?.displayAddress ?? ""
  }
  func start() {
+  trackerProtection.tick()
   threatProtection.tick()
   installNativeBridges(); startEngineControl(); select(selected)
   control = ControlServer(model: self)
   coordinator?.updateStartVisibility()
   sleepTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-   Task { @MainActor in self?.threatProtection.tick(); self?.sleepIdleTabs() }
+   Task { @MainActor in self?.threatProtection.tick(); self?.trackerProtection.tick(); self?.sleepIdleTabs() }
   }
   startMemoryPressureMonitoring()
   drainExternalURLs()
@@ -394,7 +432,7 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   if t.isExtensionApproval {
    t.title = ExtensionPackageApproval.title; t.transient = true; t.openerID = selected
   }
-  if t.isExtensionManager { t.title = "Расширения" }
+  if t.isExtensionManager { t.title = BrowserUI.string("Расширения") }
   tabs.append(t)
   if select { self.select(t.id) } else { ensureTabBrowser(t) }
   scheduleSave(); coordinator?.layout()
@@ -475,8 +513,9 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   let request = UUID(), switched = selected != id
   selectionRequest = request
   let now = Date()
+  library = nil
   if switched {
-   historyPopoverOpen = false; tabHistoryPopoverOpen = false
+   tabHistoryPopoverOpen = false
    coordinator?.stopSpeech()
    current?.lastUsed = now
    cancelTranslation(resumeOnSelection: true); coordinator?.endPageFullscreen()
@@ -499,7 +538,7 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   guard let t = tab ?? current else { return }
   t.controlWake?.cancel()
   t.lastUsed = Date()
-  if t.id == selected { selectionRequest = UUID() }
+  if t.id == selected { library = nil; selectionRequest = UUID() }
   resetTranslationDocument(t)
   var searchTemplate: String?
   if let pointer = TAEngineCopySearchTemplate(profile) { searchTemplate = String(cString: pointer); free(pointer) }
@@ -699,7 +738,7 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
  }
  func switchProfile(_ id: String) {
   guard !isTransitioning, id != profile, Self.profiles.contains(where: { $0.0 == id }) else { return }
-  historyPopoverOpen = false; tabHistoryPopoverOpen = false; navigationRequests.removeAll()
+  library = nil; tabHistoryPopoverOpen = false; navigationRequests.removeAll()
   coordinator?.stopSpeech()
   cancelTranslation()
   save(); requestTransition(.profile(id))
@@ -764,6 +803,7 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   return true
  }
  func action(_ action: Int) {
+  dismissLibrary()
   focusedAuxiliary = nil
   guard let tab = current else { return }
   if action == 0, tab.blockedHost != nil { dismissThreatWarning(); return }
@@ -810,9 +850,10 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   }
   guard !closing else { throw PreferencesError(message: "Браузер закрывается") }
   preferences = next
+  if fields.keys.allSatisfy({ ["clock", "clockUsesPageFrost", "startPageFrost"].contains($0) }) { scheduleSave(); return }
   if fields["searchEngine"] != nil { selectSearchEngine(next.searchEngine) }
   else { preferencesChanged() }
-  coordinator?.refreshWallpaper()
+  if fields["wallpaper"] != nil || fields["wallpaperPreset"] != nil || fields["wallpaperSeason"] != nil || previous.shade != next.shade { coordinator?.refreshWallpaper(reload: fields["wallpaper"] != nil) }
  }
  func chooseWallpaper() {
   let panel = NSOpenPanel(); panel.allowedContentTypes = [.jpeg, .png, .heic, .webP]; panel.canChooseDirectories = false
@@ -1027,8 +1068,11 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
    }
    if !download.isActive, let tab = (tabs + Array(miniAppPages.values)).first(where: { $0.id == id && $0.generation == event["generation"] as? String }), let restored = tab.restorationURL {
     tab.url = restored; tab.restorationURL = nil
-    if tab.isNewTab { tab.title = "Новая вкладка" }
-    if tab.id == selected { address = tab.displayAddress; TAEngineSelect(tab.isNewTab ? "" : tab.id, nil, 0) }
+    if tab.isNewTab { tab.title = BrowserUI.string("Новая вкладка") }
+    if tab.id == selected {
+     address = tab.displayAddress
+     TAEngineSelect(tab.isNewTab ? "" : tab.id, nil, 0)
+    }
     coordinator?.layout(); scheduleSave()
    }
    return
@@ -1095,13 +1139,17 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   Task { _ = await trimMemory() }
  }
  func showSettings() { coordinator?.showSettings() }
+ func showAppearanceSettings() {
+  settingsSection = "appearance"; settingsRoute = UUID()
+  showSettings()
+ }
  func showAssistantSettings() {
   settingsSection = "agent"; settingsRoute = UUID()
   showSettings()
  }
  func quit() {
   guard !isTransitioning else { return }
-  historyPopoverOpen = false; tabHistoryPopoverOpen = false; navigationRequests.removeAll()
+  library = nil; tabHistoryPopoverOpen = false; navigationRequests.removeAll()
   coordinator?.stopSpeech()
   if coordinator?.closePrivateWindowsBeforeQuit() == true { return }
   cancelTranslation()
@@ -1109,6 +1157,7 @@ struct BrowserFailure: LocalizedError { let message: String; var errorDescriptio
   requestTransition(.quit)
  }
  func didExit() {
+  trackerProtection.stop()
   threatProtection.stop()
   saveTask?.cancel(); save()
   for (owner, items) in downloadsByProfile where items.contains(where: { $0.isActive && $0.engineSession == downloadSession }) {

@@ -3,10 +3,13 @@ set -euo pipefail
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 TEST_BUILD="${TAIGA_TEST_BUILD_DIR:-$SRC/.build/tests}"
 mkdir -p "$TEST_BUILD"
+xcrun clang++ -std=c++20 "$SRC/Tests/PrivacyLinksTests.cc" -o "$TEST_BUILD/privacy-link-tests"
+"$TEST_BUILD/privacy-link-tests"
 
 MODEL_SOURCES=(
   "$SRC/Sources/AppConfiguration.swift"
   "$SRC/Sources/Core.swift"
+  "$SRC/Sources/CoreSettings.swift"
   "$SRC/Sources/Lifecycle.swift"
   "$SRC/Sources/MemoryPolicy.swift"
   "$SRC/Sources/MemoryFrames.swift"
@@ -31,11 +34,15 @@ MODEL_SOURCES=(
   "$SRC/Sources/HistoryMigration.swift"
   "$SRC/Sources/WallpaperImage.swift"
   "$SRC/Sources/Preferences.swift"
+  "$SRC/Sources/TabStrip.swift"
   "$SRC/Sources/StartTiles.swift"
   "$SRC/Sources/StartTileMigration.swift"
   "$SRC/Sources/SiteZoom.swift"
   "$SRC/Sources/SiteZoomMigration.swift"
   "$SRC/Sources/BrowserHistorySearch.swift"
+  "$SRC/Sources/AddressShortcuts.swift"
+  "$SRC/Sources/AddressSuggestions.swift"
+  "$SRC/Sources/PageElements.swift"
   "$SRC/Sources/Model.swift"
   "$SRC/Sources/TabGroups.swift"
   "$SRC/Sources/MiniApps.swift"
@@ -50,12 +57,17 @@ MODEL_SOURCES=(
   "$SRC/Sources/TranslationProtocol.swift"
   "$SRC/Sources/TranslationWorker.swift"
   "$SRC/Sources/TranslationAssetDownload.swift"
+  "$SRC/Sources/TranslationPackCache.swift"
+  "$SRC/Sources/TranslationRulesImport.swift"
   "$SRC/Sources/ThreatProtection.swift"
   "$SRC/Sources/OfflineTranslation.swift"
   "$SRC/Sources/PageTranslation.swift"
   "$SRC/Sources/FDMRequest.swift"
   "$SRC/Sources/NativeMessaging.swift"
   "$SRC/Sources/Integrations.swift"
+  "$SRC/Sources/PanelDesign.swift"
+  "$SRC/Sources/BrowserMotion.swift"
+  "$SRC/Sources/SpringMenu.swift"
   "$SRC/Sources/MediaControls.swift"
   "$SRC/Sources/SearchEngines.swift"
   "$SRC/Sources/SiteData.swift"
@@ -64,16 +76,17 @@ MODEL_SOURCES=(
 )
 run_model_test() {
   local suite="$1" test_file="$2"
+  shift 2
   swiftc -parse-as-library -import-objc-header "$SRC/Sources/Engine.h" "${MODEL_SOURCES[@]}" \
-    "$SRC/Tests/ModelTestSupport.swift" "$SRC/Tests/$test_file" -o "$TEST_BUILD/$suite"
+    "$SRC/Tests/ModelTestSupport.swift" "$SRC/Tests/$test_file" "$@" -o "$TEST_BUILD/$suite"
   "$TEST_BUILD/$suite"
 }
 clang++ -std=c++20 "$SRC/Tests/ExternalProtocolTests.cc" -o "$TEST_BUILD/external-protocol-tests"
 "$TEST_BUILD/external-protocol-tests"
-cp "$SRC/Resources/memory-activity.js" "$TEST_BUILD/"
+cp "$SRC/Resources/memory-activity.js" "$SRC/Resources/video-translation-controls.js" "$TEST_BUILD/"
 clang++ -std=c++20 "$SRC/Tests/InstanceLockTests.cc" -o "$TEST_BUILD/instance-lock-tests"
 "$TEST_BUILD/instance-lock-tests"
-swiftc "$SRC/Sources/Lifecycle.swift" "$SRC/Sources/MemoryPolicy.swift" "$SRC/Sources/MemoryFrames.swift" "$SRC/Sources/Core.swift" "$SRC/Tests/CoreTests.swift" -o "$TEST_BUILD/core-tests"
+swiftc "$SRC/Sources/Lifecycle.swift" "$SRC/Sources/MemoryPolicy.swift" "$SRC/Sources/MemoryFrames.swift" "$SRC/Sources/Core.swift" "$SRC/Sources/TabStrip.swift" "$SRC/Tests/CoreTests.swift" -o "$TEST_BUILD/core-tests"
 "$TEST_BUILD/core-tests"
 swiftc -parse-as-library "$SRC/Sources/PageBackdropCoordinates.swift" "$SRC/Tests/PageBackdropCoordinatesTests.swift" -o "$TEST_BUILD/backdrop-coordinates-tests"
 "$TEST_BUILD/backdrop-coordinates-tests"
@@ -125,7 +138,7 @@ python3 -m unittest discover -s "$SRC/Tests" -p 'test_bootstrap.py'
 python3 -m unittest discover -s "$SRC/Tests" -p 'test_bundle_privacy.py'
 python3 -m unittest discover -s "$SRC/Tests" -p 'test_brand_strings.py'
 
-swiftc -parse-as-library "$SRC/Sources/Preferences.swift" "$SRC/Tests/PreferencesTests.swift" -o "$TEST_BUILD/preferences-tests"
+swiftc -parse-as-library "$SRC/Sources/TabStrip.swift" "$SRC/Sources/Preferences.swift" "$SRC/Tests/PreferencesTests.swift" -o "$TEST_BUILD/preferences-tests"
 "$TEST_BUILD/preferences-tests"
 
 python3 -m unittest discover -s "$SRC/Tests" -p 'test_engine_*.py'
@@ -152,7 +165,7 @@ swiftc -parse-as-library "$SRC/Sources/Lifecycle.swift" "$SRC/Sources/MemoryPoli
 swiftc -parse-as-library "$SRC/Sources/SiteZoom.swift" "$SRC/Tests/SiteZoomTests.swift" -o "$TEST_BUILD/site-zoom-tests"
 "$TEST_BUILD/site-zoom-tests"
 
-run_model_test session-migration-tests SessionMigrationTests.swift
+run_model_test session-migration-tests SessionMigrationTests.swift "$SRC/Tests/SessionImportFixtures.swift"
 
 swiftc -parse-as-library "$SRC/Sources/HistoryImport.swift" "$SRC/Tests/HistoryImportTests.swift" -o "$TEST_BUILD/history-import-tests"
 "$TEST_BUILD/history-import-tests"
@@ -164,7 +177,7 @@ run_model_test extension-package-install-tests ExtensionPackageInstallTests.swif
 swiftc -parse-as-library "$SRC/Sources/StartWeather.swift" "$SRC/Tests/StartWeatherTests.swift" -o "$TEST_BUILD/start-weather-tests"
 "$TEST_BUILD/start-weather-tests"
 
-swiftc -parse-as-library "$SRC/Sources/Preferences.swift" "$SRC/Sources/WallpaperImage.swift" "$SRC/Tests/StartClockContrastTests.swift" -o "$TEST_BUILD/start-clock-contrast-tests"
+swiftc -parse-as-library "$SRC/Sources/TabStrip.swift" "$SRC/Sources/Preferences.swift" "$SRC/Sources/WallpaperImage.swift" "$SRC/Tests/StartClockContrastTests.swift" -o "$TEST_BUILD/start-clock-contrast-tests"
 "$TEST_BUILD/start-clock-contrast-tests"
 
 swiftc -parse-as-library "$SRC/Sources/AppConfiguration.swift" "$SRC/Sources/MiniApps.swift" "$SRC/Tests/MiniAppsTests.swift" -o "$TEST_BUILD/mini-apps-tests"

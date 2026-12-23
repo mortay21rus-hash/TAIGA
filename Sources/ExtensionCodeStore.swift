@@ -248,7 +248,7 @@ enum FDMAutomaticFallback {
  }
 }
 
-enum YandexExtensionImport {
+enum ProfileExtensionImport {
  struct Result: Sendable {
   var sources: [String]
   var changed = 0, unchanged = 0, failed = 0
@@ -312,7 +312,7 @@ enum YandexExtensionImport {
   let current = (existing?["key"] as? String).flatMap(ExtensionIdentity.fromPublicKey) == id
    ? (existing?["version"] as? String).flatMap(ExtensionCodeStore.versionComponents) : nil
   if let current, components.lexicographicallyPrecedes(current) { return false }
-  let staged = target.deletingLastPathComponent().appendingPathComponent(".yandex-import-" + UUID().uuidString)
+  let staged = target.deletingLastPathComponent().appendingPathComponent(".extension-import-" + UUID().uuidString)
   defer { try? manager.removeItem(at: staged) }
   try ExtensionCodeStore.synchronizeBundle(source: source, destination: staged)
   let originalHash = try String(contentsOf: staged.appendingPathComponent(".taiga-source-hash"), encoding: .utf8)

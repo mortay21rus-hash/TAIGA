@@ -46,7 +46,7 @@ struct BookmarkFolderSidebar: View {
       Button("Переименовать…") { editing = .init(folder: node.folder, parentID: node.folder.parentID) }
      }
    }
-  }.listStyle(.sidebar).accessibilityLabel("Папки закладок")
+  }.listStyle(.sidebar).scrollContentBackground(.hidden).accessibilityLabel("Папки закладок")
    .alert("Не удалось открыть папку", isPresented: Binding(get: { !openError.isEmpty }, set: { if !$0 { openError = "" } })) { Button("OK") { openError = "" } } message: { Text(openError) }
  }
 }
@@ -64,7 +64,7 @@ struct BookmarkFolderEditor: View {
  }
  var body: some View {
   VStack(alignment: .leading, spacing: 16) {
-   Text(draft.folder == nil ? "Новая папка" : "Переименовать папку").font(.headline)
+   PanelHeading(title: draft.folder == nil ? "Новая папка" : "Переименовать папку", symbol: "folder.fill", color: .blue, compact: true)
    TextField("Название папки", text: $title).textFieldStyle(.roundedBorder)
    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
    HStack {
@@ -76,7 +76,7 @@ struct BookmarkFolderEditor: View {
      } catch { self.error = error.localizedDescription }
     }.keyboardShortcut(.defaultAction)
    }
-  }.padding(24).frame(width: 360)
+  }.padding(24).frame(width: 360).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

@@ -26,21 +26,21 @@ import Foundation
    + tile("https://second.test/page", cachedTitle: "Вторая", pinned: false)
    + tile("https://user:password@ignored.test/", pinned: false)
    + tile("https://third.test/", pinned: true)
-  let snapshot = try YandexTabloImport.parse(good)
+  let snapshot = try TabloImport.parse(good)
   check(snapshot.tiles.map(\.url) == ["https://first.test/", "https://second.test/page", "https://third.test/"],
         "Tablo imports visible web tiles in file order and skips unrelated rows")
   check(snapshot.tiles.map(\.title) == ["Мой сайт", "Вторая", "third.test"] && snapshot.tiles.map(\.pinned) == [true, false, true],
         "custom titles, cached titles, host fallbacks and pins are retained")
   check(snapshot.skipped == 2, "folder and address with credentials are counted as skipped")
   let formatted = "Подпись\u{200E} сайта"
-  let formattedSnapshot = try YandexTabloImport.parse(head + tile("https://format.test/", cachedTitle: formatted, pinned: true))
+  let formattedSnapshot = try TabloImport.parse(head + tile("https://format.test/", cachedTitle: formatted, pinned: true))
   check(formattedSnapshot.tiles[0].title == formatted && StartTile.validTitle("Первая\nВторая") == nil,
         "direction marks survive in Unicode labels and embedded line breaks are rejected")
-  let repeated = try YandexTabloImport.parse(good)
+  let repeated = try TabloImport.parse(good)
   check(repeated == snapshot, "an unchanged Tablo snapshot preserves tile identities")
   for bad in [Data(), scalar(1, 3) + tile("https://example.test/", pinned: true),
               good.dropLast(), head + field(2, field(99, Data()))] {
-   do { _ = try YandexTabloImport.parse(bad); fatalError("invalid Tablo accepted") } catch {}
+   do { _ = try TabloImport.parse(bad); fatalError("invalid Tablo accepted") } catch {}
   }
   print("PASS unsupported Tablo versions, truncated messages and unknown visible records fail closed")
  }

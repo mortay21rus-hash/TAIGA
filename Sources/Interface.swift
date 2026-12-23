@@ -5,13 +5,17 @@ import UniformTypeIdentifiers
 private let pageTranslationLanguageSettings = URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension?translation")!
 
 struct IconButton: View {
+ @Environment(\.browserSymbolColor) private var symbolColor
  let symbol: String; let label: String; var enabled = true; let action: () -> Void
- var body: some View { Button(action: action) { Image(systemName: symbol).font(.system(size: 15, weight: .medium)).frame(width: 30, height: 30) }.buttonStyle(.plain).disabled(!enabled).help(label).accessibilityLabel(label) }
+ var body: some View { Button(action: action) { Image(systemName: symbol).font(.system(size: 15, weight: .medium)).foregroundStyle(symbolColor).frame(width: 30, height: 30) }.buttonStyle(.plain).disabled(!enabled).help(BrowserUI.string(label)).accessibilityLabel(BrowserUI.string(label)) }
 }
 struct ToolbarView: View {
  @Bindable var model: BrowserModel
  let addressSuggestions: AddressSuggestionsController
  @FocusState private var addressFocused: Bool
+ @Environment(\.colorScheme) private var scheme
+ @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+ @Environment(\.colorSchemeContrast) private var contrast
  @State private var addressInput = ""
  @State private var siteSearchMode: NativeSearchEngine?
  @State private var translatePopover = false
@@ -22,23 +26,21 @@ struct ToolbarView: View {
   self.addressSuggestions = addressSuggestions
  }
  private var toolbarContent: some View {
-  VStack(spacing: 0) {
+  let palette = model.palette(for: scheme)
+  let blur = model.usesPanelBlur(reduceTransparency: reduceTransparency)
+  return VStack(spacing: 0) {
    if model.preferences.sidebar {
-    HStack { Text("TAIGA").font(.system(size: 12, weight: .semibold)).tracking(2); Spacer() }.padding(.leading, 100).frame(height: 36).contentShape(.rect).gesture(WindowDragGesture())
+    HStack { Text("TAIGA").font(.system(size: 12, weight: .semibold)).tracking(2); Spacer() }.foregroundStyle(palette.strip.ink).padding(.leading, 100).frame(height: 36).contentShape(.rect).gesture(WindowDragGesture())
    } else {
-    ScrollViewReader { reader in
-     ScrollView(.vertical) { TabsView(model: model, sidebar: false) }.scrollIndicators(.hidden)
-      .onChange(of: model.selected, initial: true) { reader.scrollTo(model.selected, anchor: .center) }
-      .onChange(of: model.windowWidth) { reader.scrollTo(model.selected, anchor: .center) }
-      .onChange(of: model.tabItemWidths) { reader.scrollTo(model.selected, anchor: .center) }
-    }.frame(height: model.chromeHeight - 44 - (model.preferences.showBookmarks ? 24 : 0)).background { Color.clear.contentShape(.rect).gesture(WindowDragGesture()) }
+    TabsView(model: model, sidebar: false, palette: palette)
+     .background { Color.clear.contentShape(.rect).gesture(WindowDragGesture()) }
    }
    HStack(spacing: 5) {
-    IconButton(symbol: "sidebar.left", label: "Расположение вкладок") { model.preferences.sidebar.toggle(); model.preferencesChanged() }
-     .modifier(HistoryPanelPresentation(model: model, enabled: !model.miniApps.showRail))
+    IconButton(symbol: "sidebar.left", label: model.miniAppRailVisible ? "Скрыть панель мини-приложений" : "Показать панель мини-приложений") { model.toggleMiniAppRail() }
+     .motionTarget(.rail).accessibilityIdentifier("miniapps.toggleRail")
     IconButton(symbol: "chevron.left", label: "Назад", enabled: model.current?.back == true || model.current?.blockedHost != nil) { model.action(0) }
      .contextMenu { Button("История этой вкладки…") { model.showTabHistory() } }
-     .popover(isPresented: $model.tabHistoryPopoverOpen, arrowEdge: .top) { TabNavigationView(model: model) }
+     .springPopover(isPresented: $model.tabHistoryPopoverOpen, arrowEdge: .top) { TabNavigationView(model: model) }
     IconButton(symbol: "chevron.right", label: "Вперёд", enabled: model.current?.forward == true) { model.action(1) }
      .contextMenu { Button("История этой вкладки…") { model.showTabHistory() } }
     IconButton(symbol: model.current?.loading == true ? "xmark" : "arrow.clockwise", label: "Обновить") { model.action(model.current?.loading == true ? 3 : 2) }
@@ -46,12 +48,12 @@ struct ToolbarView: View {
     HStack(spacing: 9) {
      if model.current?.isExtensionApproval == true {
       Label(ExtensionPackageApproval.title, systemImage: "puzzlepiece.extension")
-       .font(.system(size: 13)).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+       .font(.system(size: 13)).foregroundStyle(palette.field.ink).frame(maxWidth: .infinity, alignment: .leading)
      } else {
-      if AppConfiguration.isPrivate { Image(systemName: "eye.slash.fill").help("Инкогнито") }
-      Button { pageInformation.toggle() } label: { Image(systemName: model.current?.isNewTab == true ? "magnifyingglass" : "slider.horizontal.3").foregroundStyle(.secondary).font(.system(size: 12)).frame(width: 20, height: 28) }
+      if AppConfiguration.isPrivate { Image(systemName: "eye.slash.fill").foregroundStyle(palette.field.ink).help("Инкогнито") }
+      Button { pageInformation.toggle() } label: { Image(systemName: model.current?.isNewTab == true ? "magnifyingglass" : "slider.horizontal.3").foregroundStyle(palette.field.ink.opacity(0.75)).font(.system(size: 12)).frame(width: 20, height: 28) }
        .buttonStyle(.plain).disabled(model.current?.live != true || model.current?.blockedHost != nil).help("Информация о странице").accessibilityLabel("Информация о странице")
-       .popover(isPresented: $pageInformation) { PageInformationView(model: model) { pageInformation = false } }
+       .springPopover(isPresented: $pageInformation) { PageInformationView(model: model) { pageInformation = false } }
       if let engine = siteSearchMode {
        Button(action: exitSiteSearch) {
         HStack(spacing: 4) {
@@ -59,11 +61,14 @@ struct ToolbarView: View {
          Image(systemName: "xmark").font(.system(size: 8, weight: .semibold))
         }.font(.caption).padding(.horizontal, 7).padding(.vertical, 3)
          .background(.quaternary, in: .capsule)
-       }.buttonStyle(.plain).frame(maxWidth: 125)
+       }.buttonStyle(.plain).foregroundStyle(palette.field.ink).frame(maxWidth: 125)
         .accessibilityLabel("Выйти из поиска на \(engine.displayName)")
       }
       TextField(siteSearchMode == nil ? "Поиск или адрес сайта" : "Запрос для сайта", text: addressBinding)
        .textFieldStyle(.plain).font(.system(size: 13)).focused($addressFocused)
+       .foregroundStyle(palette.field.ink)
+       .tint(palette.fieldIsColored ? palette.field.ink : Color.accentColor)
+       .environment(\.colorScheme, palette.field.dark ? .dark : .light)
        .onSubmit(submitAddress)
        .onKeyPress(.tab, phases: .down) { key in
         guard key.modifiers.isEmpty, let engine = siteSearchCandidate,
@@ -79,19 +84,25 @@ struct ToolbarView: View {
        }
       if let engine = siteSearchCandidate {
        Button { enterSiteSearch(engine) } label: {
-        Text("Tab").font(.caption.monospaced()).padding(.horizontal, 6).padding(.vertical, 2)
+        Text("Tab").foregroundStyle(palette.field.ink).font(.caption.monospaced()).padding(.horizontal, 6).padding(.vertical, 2)
          .background(.quaternary, in: .rect(cornerRadius: 4))
        }.buttonStyle(.plain).accessibilityLabel("Поиск на \(engine.displayName)")
         .help("Поиск на \(engine.displayName) по Tab")
       }
       IconButton(symbol: model.bookmarks.contains(where: { $0.url == model.current?.url }) ? "star.fill" : "star", label: "Добавить в закладки") { model.bookmark() }
      }
-    }.padding(.horizontal, 12).frame(height: 32).glassEffect(.regular, in: .capsule).background {
+    }.padding(.horizontal, 12).frame(height: 32)
+    .environment(\.browserSymbolColor, palette.field.ink)
+    .background(palette.field.color, in: .capsule)
+    .overlay {
+     if addressFocused { Capsule().strokeBorder(palette.field.ink.opacity(contrast == .increased ? 0.8 : 0.23), lineWidth: 1).allowsHitTesting(false) }
+    }
+    .background {
      AddressSuggestionsAnchor(controller: addressSuggestions, endEditing: endAddressEditing)
     }
-    IconButton(symbol: "character.bubble", label: "Перевод на русский") { translatePopover.toggle() }.popover(isPresented: $translatePopover) {
+    IconButton(symbol: "character.bubble", label: "Перевод на русский") { translatePopover.toggle() }.springPopover(isPresented: $translatePopover) {
      VStack(alignment: .leading, spacing: 14) {
-      Text("Перевод на русский").font(.headline)
+      PanelHeading(title: "Перевод на русский", symbol: "character.bubble.fill", color: .indigo, compact: true)
       Toggle("Переводить иностранные страницы", isOn: $model.preferences.autoTranslate).onChange(of: model.preferences.autoTranslate) { model.preferencesChanged() }
       Button(model.translating ? "Отменить перевод" : model.current?.translated == true ? "Показать оригинал" : "Перевести страницу") {
        Task { await model.toggleTranslation() }
@@ -118,31 +129,34 @@ struct ToolbarView: View {
        Text(message).font(.caption).foregroundStyle(.secondary)
       }
       if let languages = model.current?.translationMissingLanguages, !languages.isEmpty {
-       let locale = Locale(identifier: "ru")
+       let locale = BrowserUI.locale
        let names = languages.map { "«\((locale.localizedString(forIdentifier: $0) ?? $0).capitalized)»" }.sorted()
-       let packs = (names + ["«Русский»"]).formatted(.list(type: .and).locale(locale))
+       let packs = (names + [BrowserUI.string("«Русский»")]).formatted(.list(type: .and).locale(locale))
        Text("В разделе «Языки перевода» загрузите \(packs), если они ещё не установлены. После загрузки вернитесь в TAIGA.").font(.caption).foregroundStyle(.secondary)
        Link("Открыть настройки macOS…", destination: pageTranslationLanguageSettings)
       }
       Divider()
-      Button("Перевод видео…") { model.showVideoTranslation(); translatePopover = false }
+      Button("Перевод видео…", systemImage: "play.rectangle") { model.showVideoTranslation(); translatePopover = false }.buttonStyle(.glass)
       Text("Страницы переводятся на Mac. Для живой озвучки видео требуется вход в аккаунт Яндекса.").font(.caption).foregroundStyle(.secondary)
-     }.padding(20).frame(width: 300)
+     }.toggleStyle(.switch).padding(18).frame(width: 350).panelBackground()
     }
-    IconButton(symbol: "puzzlepiece.extension", label: "Расширения") { extensionsPopover.toggle() }.popover(isPresented: $extensionsPopover) {
+    IconButton(symbol: "puzzlepiece.extension", label: "Расширения") { extensionsPopover.toggle() }.springPopover(isPresented: $extensionsPopover) {
      ExtensionsView(model: model) { id in extensionsPopover = false; Task { do { try await model.invokeExtension(id) } catch { model.status = error.localizedDescription } } }
     }
-    DownloadsProgressButton(model: model)
-    IconButton(symbol: "play.rectangle", label: "Аудио и видео") { model.mediaPopoverOpen.toggle() }.popover(isPresented: $model.mediaPopoverOpen) { MediaControlsView(model: model) }
+    if !model.miniApps.showRail { LibraryButton(model: model, section: .bookmarks, anchor: .toolbar) }
+    LibraryButton(model: model, section: .history, anchor: .toolbar)
+    LibraryButton(model: model, section: .downloads, anchor: .toolbar)
+    IconButton(symbol: "play.rectangle", label: "Аудио и видео") { model.mediaPopoverOpen.toggle() }.springPopover(isPresented: $model.mediaPopoverOpen) { MediaControlsView(model: model) }
     PageActionsMenu(model: model)
-    AssistantPanelButton(model: model, onRight: true)
-    Menu {
-     Button("Новое окно инкогнито", systemImage: "eye.slash") { model.coordinator?.privateWindowAction() }
+    AssistantPanelButton(model: model)
+    SpringMenu { closeMenu in
+     Button("Новое окно инкогнито", systemImage: "eye.slash") { closeMenu(); model.coordinator?.privateWindowAction() }
      Divider()
-     ForEach(BrowserModel.profiles, id: \.0) { item in Button { model.switchProfile(item.0) } label: { if model.profile == item.0 { Label(item.1, systemImage: "checkmark") } else { Text(item.1) } } }
-    } label: { Image(systemName: "person.crop.circle.fill").font(.system(size: 22)).foregroundStyle(.secondary) }.menuStyle(.borderlessButton).fixedSize().help("Профиль: \(model.profileTitle)")
-    IconButton(symbol: "gearshape", label: "Настройки TAIGA") { model.showSettings() }
+     ForEach(BrowserModel.profiles, id: \.0) { item in Button { closeMenu(); model.switchProfile(item.0) } label: { if model.profile == item.0 { Label(BrowserUI.string(item.1), systemImage: "checkmark") } else { Text(BrowserUI.string(item.1)) } } }
+    } label: { Image(systemName: "person.crop.circle.fill").font(.system(size: 22)).foregroundStyle(palette.symbols(contrast)) }.fixedSize().accessibilityIdentifier("toolbar.profile").help("Профиль: \(model.profileTitle)")
+    IconButton(symbol: "gearshape", label: "Настройки TAIGA") { model.showSettings() }.motionTarget(.settings)
    }.frame(height: 44).padding(.horizontal, 10)
+    .environment(\.browserSymbolColor, palette.symbols(contrast))
    if model.preferences.showBookmarks { HStack(spacing: 18) {
     ForEach(model.bookmarks.prefix(8)) { b in
      Button { model.navigate(b.url) } label: {
@@ -155,21 +169,30 @@ struct ToolbarView: View {
      }.buttonStyle(.plain).contextMenu { Button("Удалить закладку") { model.bookmarks.removeAll { $0.id == b.id }; model.scheduleSave() } }
     }
     Spacer(minLength: 0)
-   }.padding(.horizontal, 16).frame(height: 24) }
+   }.padding(.horizontal, 16).frame(height: 24).foregroundStyle(palette.bar.ink) }
+  }
+  .background {
+   TabShelf(navigationHeight: model.preferences.showBookmarks ? 68 : 44)
+    .fill(palette.stripFill, style: FillStyle(eoFill: true))
+    .opacity(palette.stripOpacity(blur: blur))
   }
  }
  var body: some View {
   toolbarWithAddressEditing
-   .overlay(alignment: .bottom) { Rectangle().fill(.white.opacity(0.15)).frame(height: 0.5) }
+   // Sheets must outlive a temporary rail and stay attached to the main window.
+   .springSheet(item: $model.miniAppRailSheet, from: model.miniAppRailSheet?.target) { sheet in
+    switch sheet {
+    case .manager, .add: MiniAppManagerView(model: model)
+    case .colors: BrowserThemePicker(model: model) { model.preferences.theme = $0; model.preferencesChanged() }
+    }
+   }
    .onChange(of: model.profile) {
     resetAddressEditing()
-    model.historyPopoverOpen = false
     model.mediaPopoverOpen = false
     model.mediaReferences.removeAll()
    }
    .onChange(of: model.selected) {
     resetAddressEditing()
-    model.historyPopoverOpen = false
    }
    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
     Task { await model.retryPageTranslationIfLanguageInstalled() }
@@ -273,51 +296,155 @@ private struct PageTranslationSourcePicker: View {
  }
 }
 
-struct TabItemWidth: LayoutValueKey { static let defaultValue = 154.0 }
-struct ChromeTabLayout: Layout {
+private struct ChromeTabLayout: Layout {
+ let strip: TabStrip
+ let plan: TabStrip.Layout
+
  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-  let width = proposal.width ?? 900
-  let frames = CompactChrome.placements(width: width, itemWidths: subviews.map { $0[TabItemWidth.self] })
-  return CGSize(width: width, height: (frames.last?.y ?? 4) + 32)
+  CGSize(width: strip.width, height: plan.height)
  }
  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-  let frames = CompactChrome.placements(width: bounds.width, itemWidths: subviews.map { $0[TabItemWidth.self] })
-  for (index, frame) in frames.enumerated() { subviews[index].place(at: CGPoint(x: bounds.minX + frame.x, y: bounds.minY + frame.y), anchor: .topLeading, proposal: ProposedViewSize(width: frame.width, height: 28)) }
+  for (view, frame) in zip(subviews, plan.frames) {
+   view.place(at: CGPoint(x: bounds.minX + frame.x, y: bounds.minY + frame.y),
+              anchor: .topLeading, proposal: ProposedViewSize(width: frame.width, height: 28))
+  }
  }
 }
 struct TabFavicon: View {
  let tab: BrowserTab; let selected: Bool
  var body: some View {
   if tab.blockedHost == nil, BrowserAddress.internalDisplayURL(tab.url) == nil, let icon = tab.favicon { Image(nsImage: icon).resizable().renderingMode(.original).interpolation(.high).aspectRatio(contentMode: .fit).frame(width: 16, height: 16).accessibilityHidden(true) }
-  else { Image(systemName: tab.symbol).font(.system(size: 14)).foregroundStyle(selected ? Color.accentColor : .secondary).frame(width: 16, height: 16).accessibilityHidden(true) }
+  else { Image(systemName: tab.symbol).font(.system(size: 14)).opacity(selected ? 1 : 0.78).frame(width: 16, height: 16).accessibilityHidden(true) }
+ }
+}
+// Keep the tracking area fixed while the icon moves and the close button appears.
+// AppKit clips it to the visible portion of the scrolling strip.
+struct TabHoverRegion: NSViewRepresentable {
+ @Binding var hovered: Bool
+
+ final class Region: NSView {
+  var changed: ((Bool) -> Void)?
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func mouseEntered(with event: NSEvent) { changed?(true) }
+  override func mouseExited(with event: NSEvent) { changed?(false) }
+ }
+ func makeNSView(context: Context) -> Region {
+  let view = Region()
+  // Otherwise visibleRect can span the whole scroll view on modern macOS.
+  view.clipsToBounds = true
+  view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .mouseEnteredAndExited, .activeAlways],
+                                      owner: view, userInfo: nil))
+  return view
+ }
+ func updateNSView(_ view: Region, context: Context) {
+  view.changed = { hovered = $0 }
+ }
+}
+private struct CompactTabButton: View {
+ let model: BrowserModel
+ let tab: BrowserTab
+ let selected: Bool
+ @State private var hovered = false
+
+ var body: some View {
+  Button { model.select(tab.id) } label: {
+   TabFavicon(tab: tab, selected: selected)
+    .offset(x: hovered ? -6 : 0)
+    .frame(maxWidth: .infinity, minHeight: 28)
+    .contentShape(.rect)
+  }
+  .buttonStyle(.plain)
+  .accessibilityLabel("Вкладка: \(tab.title)")
+  .accessibilityAddTraits(selected ? .isSelected : [])
+  .accessibilityAction(named: "Закрыть вкладку") { model.close(tab.id) }
+  .overlay(alignment: .trailing) {
+   if hovered {
+    Button { model.close(tab.id) } label: {
+     Image(systemName: "xmark").font(.system(size: 9, weight: .bold))
+      .frame(width: 14, height: 14).background(.primary.opacity(0.12), in: .circle)
+      .frame(width: 16, height: 28).contentShape(.rect)
+    }.buttonStyle(.plain).help("Закрыть вкладку").accessibilityLabel("Закрыть \(tab.title)")
+   }
+  }
+  .background { TabHoverRegion(hovered: $hovered) }
  }
 }
 struct TabsView: View {
  @Bindable var model: BrowserModel; var sidebar: Bool
+ let palette: BrowserPalette
+ @Environment(\.colorSchemeContrast) private var contrast
  var body: some View {
   if sidebar {
    LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 6)], spacing: 6) {
-    TabOverviewButton(model: model)
-    ForEach(model.ordered) { tab in tabButton(tab, pinned: tab.pinned) }
+    TabOverviewButton(model: model, palette: palette)
+    ForEach(model.ordered) { tab in tabButton(tab, width: TabStrip.preferredWidth) }
     plus
    }
   } else {
-   ChromeTabLayout {
-    TabOverviewButton(model: model).layoutValue(key: TabItemWidth.self, value: 34)
-    ForEach(model.ordered) { tab in tabButton(tab, pinned: tab.pinned).id(tab.id).layoutValue(key: TabItemWidth.self, value: tab.pinned ? 34 : 154) }
-    plus.layoutValue(key: TabItemWidth.self, value: 28)
-   }
+   let tabs = model.ordered
+   let strip = TabStrip(width: model.windowWidth, count: tabs.count)
+   let pinned = tabs.prefix(while: \.pinned).count
+   let plan = strip.layout(pinned: pinned, mode: model.preferences.tabWrapMode)
+   ScrollViewReader { reader in
+    ScrollView(.vertical) {
+     ChromeTabLayout(strip: strip, plan: plan) {
+      TabOverviewButton(model: model, palette: palette)
+      ForEach(tabs) { tab in tabButton(tab, width: plan.tabWidth).id(tab.id) }
+      plus
+     }
+    }
+    .scrollIndicators(.hidden)
+    .onChange(of: model.selected, initial: true) { reader.scrollTo(model.selected, anchor: .center) }
+    .onChange(of: plan.frames) { reader.scrollTo(model.selected, anchor: .center) }
+    .onChange(of: tabs.firstIndex { $0.id == model.selected }) { reader.scrollTo(model.selected, anchor: .center) }
+   }.frame(height: strip.visibleHeight)
   }
  }
- var plus: some View { Button { model.newTab() } label: { Image(systemName: "plus").frame(maxWidth: .infinity).frame(height: 28).contentShape(.rect) }.buttonStyle(.plain).help("Новая вкладка ⌘T").accessibilityLabel("Новая вкладка") }
- func tabButton(_ tab: BrowserTab, pinned: Bool) -> some View {
-  HStack(spacing: 6) {
-   Button { model.select(tab.id) } label: {
-    HStack(spacing: 7) { TabFavicon(tab: tab, selected: tab.id == model.selected); if !pinned { Text(tab.title).font(.system(size: 12)).lineLimit(1); Spacer(minLength: 0) } }.contentShape(.rect)
-   }.buttonStyle(.plain).accessibilityLabel("Вкладка: \(tab.title)")
-   if !pinned { Button { model.close(tab.id) } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(.secondary).frame(width: 18, height: 26) }.buttonStyle(.plain).accessibilityLabel("Закрыть \(tab.title)") }
-  }.padding(.horizontal, 9).frame(height: 28)
-  .background(tab.id == model.selected ? Color.primary.opacity(0.09) : Color.primary.opacity(0.025), in: .rect(cornerRadius: 7))
+ private var plus: some View {
+  Button { model.newTab() } label: {
+   Image(systemName: "plus").font(.system(size: 13, weight: .medium))
+    .foregroundStyle(palette.symbols(contrast)).frame(width: 23, height: 23)
+    .background(palette.bar.color.opacity(palette.colored ? 1 : 0.84), in: .circle)
+    .frame(maxWidth: .infinity).frame(height: 28).contentShape(.rect)
+  }.buttonStyle(.plain).help("Новая вкладка ⌘T").accessibilityLabel("Новая вкладка")
+ }
+ private func tabButton(_ tab: BrowserTab, width: Double) -> some View {
+  let narrow = width < 96
+  let showTitle = !tab.pinned && width >= 68
+  let selected = tab.id == model.selected
+  return HStack(spacing: 0) {
+   if !tab.pinned && width < 54 {
+    CompactTabButton(model: model, tab: tab, selected: selected)
+   } else {
+    Button { model.select(tab.id) } label: {
+     HStack(spacing: narrow ? 4 : 7) {
+      TabFavicon(tab: tab, selected: selected)
+      if showTitle {
+       Text(tab.title).font(.system(size: 12)).lineLimit(1)
+      }
+     }
+     .padding(.leading, showTitle ? (narrow ? 5 : 9) : 0)
+     .padding(.trailing, showTitle && !narrow ? 9 : 0)
+     .frame(maxWidth: .infinity, minHeight: 28, alignment: showTitle ? .leading : .center)
+     .contentShape(.rect)
+    }.buttonStyle(.plain).accessibilityLabel("Вкладка: \(tab.title)")
+     .accessibilityAddTraits(selected ? .isSelected : [])
+     .accessibilityAction(named: "Закрыть вкладку") { model.close(tab.id) }
+    if !tab.pinned {
+     Button { model.close(tab.id) } label: {
+      Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).opacity(0.76)
+       .frame(width: 24, height: 28).contentShape(.rect)
+     }.buttonStyle(.plain).accessibilityLabel("Закрыть \(tab.title)").padding(.trailing, narrow ? 0 : 5)
+    }
+   }
+  }.frame(height: 28)
+  .foregroundStyle(selected ? palette.bar.ink : palette.strip.ink)
+  .background {
+   if selected {
+    RoundedRectangle(cornerRadius: 8).fill(palette.selectedFill)
+     .shadow(color: .black.opacity(0.08), radius: 1, y: 0.5)
+   }
+  }
   .contextMenu {
    Button(tab.pinned ? "Открепить" : "Закрепить") { model.pin(tab.id) }
    Button("Дублировать") { model.newTab(tab.url) }
@@ -356,9 +483,33 @@ private struct ThreatWarningView: View {
   .background(Color(nsColor: .windowBackgroundColor))
  }
 }
+private struct StartSearchField: View {
+ let model: BrowserModel
+ @State private var query = ""
+ @FocusState private var searchFocused: Bool
+
+ var body: some View {
+  HStack(spacing: 12) {
+   Image(systemName: "magnifyingglass").accessibilityHidden(true)
+   TextField("Поиск или адрес сайта", text: $query)
+    .textFieldStyle(.plain).focused($searchFocused)
+    .accessibilityIdentifier("start.search")
+    .onSubmit {
+     let input = query
+     query = ""
+     searchFocused = false
+     model.navigate(input)
+    }
+   Image(systemName: "return").foregroundStyle(.secondary).accessibilityHidden(true)
+  }
+  .padding(.horizontal, 20).frame(maxWidth: 650).frame(height: 52)
+  .startGlass(model, in: .capsule)
+  .contentShape(.capsule)
+  .simultaneousGesture(TapGesture().onEnded { searchFocused = true })
+ }
+}
 struct NewTabView: View {
  @Bindable var model: BrowserModel
- @State private var query = ""
  private static let appIcon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
  var body: some View {
   if let host = model.current?.blockedHost {
@@ -375,7 +526,7 @@ struct NewTabView: View {
       Spacer(minLength: 24)
       VStack(spacing: 18) {
        if model.startPageVisible && !AppConfiguration.isPrivate {
-        StartClockView(darkInk: model.startPageDarkInk) { model.navigate(StartWeatherSnapshot.sourceURL.absoluteString) }
+        StartClockView(model: model, darkInk: model.startPageDarkInk) { model.navigate(StartWeatherSnapshot.sourceURL.absoluteString) }
        }
        VStack(spacing: 6) {
         HStack(spacing: 8) {
@@ -385,7 +536,10 @@ struct NewTabView: View {
         Text(AppConfiguration.isPrivate ? "Инкогнито" : "Твоё пространство в интернете").font(.system(size: 12)).opacity(0.8)
        }.foregroundStyle(model.startPageDarkInk ? Color.black.opacity(0.8) : Color.white).shadow(color: .black.opacity(model.startPageDarkInk ? 0.06 : 0.35), radius: 12, y: 3)
       }
-      HStack(spacing: 12) { Image(systemName: "magnifyingglass"); TextField("Поиск или адрес сайта", text: $query).textFieldStyle(.plain).onSubmit { model.navigate(query) }; Image(systemName: "return").foregroundStyle(.secondary) }.padding(.horizontal, 20).frame(height: 52).glassEffect(.regular, in: .capsule).frame(maxWidth: 650)
+      // The window reuses one hosting view for all tabs. Scope editing to this start page.
+      if let tab = model.current, tab.isNewTab {
+       StartSearchField(model: model).id(tab.instance)
+      }
       if AppConfiguration.isPrivate {
        VStack(spacing: 12) {
         Image(systemName: "eye.slash").font(.system(size: 34, weight: .light))
@@ -393,21 +547,75 @@ struct NewTabView: View {
         Text("История, cookies и данные сайтов удалятся при закрытии этого окна. Скачанные файлы останутся на Mac.")
          .font(.system(size: 13)).multilineTextAlignment(.center)
         Text("Сайты и интернет-провайдер по-прежнему видят твою активность.").font(.system(size: 12)).foregroundStyle(.secondary)
-       }.padding(24).frame(maxWidth: 480).background(.regularMaterial, in: .rect(cornerRadius: 20))
+       }.padding(24).frame(maxWidth: 480).startGlass(model, in: .rect(cornerRadius: 20))
       } else { StartTileGrid(model: model) }
       Spacer(minLength: 24)
      }.padding(.horizontal, 32).frame(maxWidth: .infinity).frame(minHeight: max(0, geometry.size.height - 56))
     }.scrollIndicators(.hidden)
-    HStack { Text(model.profileTitle).font(.system(size: 11)).foregroundStyle(.white.opacity(0.8)); Spacer(); Button { model.showSettings() } label: { Label("Настроить", systemImage: "slider.horizontal.3").font(.system(size: 12)) }.buttonStyle(.glass) }.padding(.horizontal, 20).frame(height: 56)
+    HStack {
+     Text(model.profileTitle).font(.system(size: 11)).foregroundStyle(model.startPageDarkInk ? Color.black : Color.white).shadow(color: model.startPageDarkInk ? .white : .black, radius: 2)
+     Spacer()
+     Button { model.showAppearanceSettings() } label: {
+      Label("Настроить", systemImage: "slider.horizontal.3").font(.system(size: 12))
+       .padding(.horizontal, 12).frame(height: 28).contentShape(.capsule)
+     }
+     .buttonStyle(.plain)
+     .startGlass(model, in: .capsule, interactive: true)
+    }.padding(.horizontal, 20).frame(height: 56)
    }
   }
  }
 }
 struct SidebarView: View {
  @Bindable var model: BrowserModel
- var body: some View { ScrollView { VStack(alignment: .leading, spacing: 15) { HStack { Image(systemName: "leaf"); Text("TAIGA").fontWeight(.semibold).tracking(2); Spacer() }.padding(.top, 12); TabsView(model: model, sidebar: true); Spacer() }.padding(12) } }
+ @Environment(\.colorScheme) private var scheme
+ @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+ var body: some View {
+  let palette = model.palette(for: scheme)
+  let blur = model.usesPanelBlur(reduceTransparency: reduceTransparency)
+  ScrollView {
+   VStack(alignment: .leading, spacing: 15) {
+    HStack { Image(systemName: "leaf"); Text("TAIGA").fontWeight(.semibold).tracking(2); Spacer() }
+     .foregroundStyle(palette.strip.ink).padding(.top, 12)
+    TabsView(model: model, sidebar: true, palette: palette)
+   }.padding(12)
+  }
+  .background(palette.strip.color.opacity(palette.stripOpacity(blur: blur)))
+ }
 }
 extension Notification.Name { static let taigaFocusAddress = Notification.Name("taiga.focusAddress") }
+extension BrowserModel {
+ func palette(for scheme: ColorScheme) -> BrowserPalette {
+  BrowserPalette(previewTheme ?? preferences.theme, systemDark: scheme == .dark)
+ }
+ func usesPanelBlur(reduceTransparency: Bool) -> Bool {
+  preferences.blurPanels && !reduceTransparency && current?.blockedHost == nil
+ }
+
+ // TAIGA's own pages and reader UI can no longer infer the Mac theme from Chromium.
+ var interfaceTheme: String {
+  if let dark = preferences.theme.darkAppearance { return dark ? "dark" : "light" }
+  return NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+ }
+}
+private final class MiniAppNoticePanel: NSPanel {
+ override var canBecomeKey: Bool { false }
+ override var canBecomeMain: Bool { false }
+
+ init(frame: NSRect) {
+  super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+  isReleasedWhenClosed = false
+  isOpaque = false
+  backgroundColor = .clear
+  hasShadow = false
+  hidesOnDeactivate = false
+  isExcludedFromWindowsMenu = true
+  collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+  contentView?.wantsLayer = true
+  contentView?.layer?.masksToBounds = true
+ }
+}
+
 @MainActor final class WindowCoordinator: NSObject, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
  let window: NSWindow; let model: BrowserModel
  private let addressSuggestions: AddressSuggestionsController
@@ -415,13 +623,21 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
  lazy var textEditor = TextEditingController(model: model)
  lazy var internalPages = InternalPageStyler(model: model)
  lazy var screenshotEditor = ScreenshotEditor()
- let wallpaper = NSImageView(); let shade = NSView(); let pageBacking = NSView()
+ let wallpaper = NSView(); let shade = NSView(); let pageBacking = NSView()
  let pageBackdrop: PageBackdrop
  let appRail: NSHostingView<MiniAppRail>
  let leftDivider = MiniPanelDividerView(); let rightDivider = MiniPanelDividerView()
  private let dividerWidth = CGFloat(MiniApp.dividerWidth)
  private let minimumPageWidth: CGFloat = 320
- private var appRailWidth: CGFloat { model.miniApps.showRail ? 48 : 0 }
+ private let miniAppMotion = MiniAppMotion()
+ private var noticePanel: MiniAppNoticePanel?
+ private let railWidth: CGFloat = 48
+ private var railTarget: (profile: String, visible: Bool)?
+ private var railStart: (time: CFTimeInterval, width: CGFloat)?
+ private var railDisplayLink: CADisplayLink?
+ private var railExtent: CGFloat = 0
+ private var railOverlaysPage: Bool { model.railNoticeID != nil || (noticePanel != nil && !model.miniApps.showRail && railExtent > 0) }
+ private var appRailWidth: CGFloat { railOverlaysPage ? 0 : railExtent }
  private var tabSidebarWidth: CGFloat { model.preferences.sidebar ? 222 : 0 }
  var visibleLeftPanelWidth: CGFloat = 0; var visibleRightPanelWidth: CGFloat = 0
  let toolbar: NSHostingView<ToolbarView>; let newtab: NSHostingView<NewTabView>; let sidebar: NSHostingView<SidebarView>
@@ -437,6 +653,7 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
  private var pageOwnsFullscreenSpace = false
  var isPageFullscreen: Bool { pageFullscreen != nil }
  var observers: [NSObjectProtocol] = []; var eventMonitor: Any?
+ private var systemAppearanceObservation: NSKeyValueObservation?
  private var occlusionCheck: Task<Void, Never>?
  private var embeddedOccluded = false
  private var windowHiddenAt: Date?
@@ -453,11 +670,31 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   super.init(); toolbar.safeAreaRegions = []; toolbar.sizingOptions = []; newtab.safeAreaRegions = []; sidebar.safeAreaRegions = []; appRail.safeAreaRegions = []; appRail.sizingOptions = []
   window.delegate = self; window.isReleasedWhenClosed = false
   guard let root = window.contentView else { return }
-  wallpaper.imageScaling = .scaleAxesIndependently; wallpaper.wantsLayer = true; root.addSubview(wallpaper); shade.wantsLayer = true; root.addSubview(shade)
-  pageBacking.wantsLayer = true; pageBacking.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor; root.addSubview(pageBacking)
+  wallpaper.wantsLayer = true
+  wallpaper.layer?.contentsGravity = .resizeAspectFill
+  wallpaper.layer?.masksToBounds = true
+  root.addSubview(wallpaper); shade.wantsLayer = true; root.addSubview(shade)
   root.addSubview(pageBackdrop.view)
+  pageBacking.wantsLayer = true; pageBacking.layer?.backgroundColor = NSColor.white.cgColor; root.addSubview(pageBacking)
   for view in [toolbar, newtab, sidebar, appRail, leftDivider, rightDivider] as [NSView] { root.addSubview(view) }
   refreshWallpaper(); updateAppearance(); layout(); buildMenu()
+  for name in [NSNotification.Name.NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
+   observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+    MainActor.assumeIsolated { self?.refreshWallpaper() }
+   })
+  }
+  observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+   MainActor.assumeIsolated { self?.refreshWallpaper() }
+  })
+  systemAppearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
+   MainActor.assumeIsolated {
+    guard let self, self.model.preferences.theme == .system else { return }
+    self.updateAppearance()
+   }
+  }
+  observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+   MainActor.assumeIsolated { self?.layout() }
+  })
   for name in [NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification] {
    observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in MainActor.assumeIsolated { self?.layout() } })
   }
@@ -483,6 +720,12 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
    if self.addressSuggestions.handle(event) { return nil }
    guard event.type == .keyDown else { return event }
    if self.isAuxiliaryWindow(event.window ?? NSApp.keyWindow) { return event }
+   if event.keyCode == 53, !self.hasAttachedSheet,
+      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+      let host = event.window, host === self.window || TAEngineOwnsSurface(Unmanaged.passUnretained(host).toOpaque()),
+      (host.firstResponder as? NSTextView)?.hasMarkedText() != true, BrowserMotion.dismissTopPopover() {
+    return nil
+   }
    if event.keyCode == 53, self.isPageFullscreen {
     self.endPageFullscreen()
     return nil
@@ -496,10 +739,17 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
    return self.model.handleShortcut(key: key, modifiers: modifiers) ? nil : event
   }
  }
+ func updateChromePalette() {
+  let palette = model.palette(for: model.interfaceTheme == "dark" ? .dark : .light)
+  let color = NSColor(palette.bar.color)
+  window.backgroundColor = color
+  pageBackdrop.setTint(color, opacity: palette.tintOpacity)
+ }
  func updateAppearance() {
-  let theme = model.preferences.theme
-  window.appearance = theme == "dark" ? NSAppearance(named: .darkAqua) : theme == "light" ? NSAppearance(named: .aqua) : nil
-  for panel in [model.settingsWindow, bookmarksWindow, downloadsWindow, taskManager.window, screenshotEditor.window] { panel?.appearance = window.appearance }
+  window.appearance = model.preferences.theme.darkAppearance.flatMap { NSAppearance(named: $0 ? .darkAqua : .aqua) }
+  updateChromePalette()
+  for panel in [model.settingsWindow, taskManager.window, screenshotEditor.window] { panel?.appearance = window.appearance }
+  TAEngineSetDeveloperTheme(model.interfaceTheme == "dark")
   internalPages.refreshAll()
  }
  func showBrowser(activate: Bool = false) {
@@ -510,6 +760,8 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   if activate { NSApp.activate() }
  }
  func windowDidMiniaturize(_ notification: Notification) {
+  miniAppMotion.reset()
+  finishRailMotion(at: model.miniAppRailVisible ? railWidth : 0)
   TAEngineHideEmbeddedSurfaces()
   updateStartVisibility()
  }
@@ -548,11 +800,40 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
    self.embeddedOccluded = true; TAEngineSetEmbeddedOcclusion(true)
   }
  }
- func refreshWallpaper() {
-  let custom = model.preferences.wallpaper
-  wallpaper.image = NSImage(contentsOfFile: custom.isEmpty ? Bundle.main.path(forResource: "wallpaper", ofType: "jpg") ?? "" : custom)
-  shade.layer?.backgroundColor = NSColor.black.withAlphaComponent(model.preferences.shade).cgColor
-  model.startPageDarkInk = WallpaperImage.clockNeedsDarkInk(wallpaper.image?.cgImage(forProposedRect: nil, context: nil, hints: nil), shade: model.preferences.shade)
+ private var wallpaperTimer: Timer?
+ private var displayedWallpaper: URL?
+ func refreshWallpaper(reload: Bool = false) {
+  let prefs = model.preferences
+  let now = Date()
+  let builtin = prefs.wallpaper.isEmpty
+  let name = prefs.wallpaperPreset.resource(season: prefs.wallpaperSeason, date: now)
+  let url = builtin ? WallpaperImage.url(named: name) : URL(fileURLWithPath: prefs.wallpaper)
+  if reload || url != displayedWallpaper || model.startPageWallpaper == nil {
+   let selected = url.flatMap { NSImage(contentsOf: $0) }
+   let fallback = selected ?? WallpaperImage.url(named: "summer-day").flatMap { NSImage(contentsOf: $0) }
+   if let image = fallback?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+    if model.startPageVisible && model.startPageWallpaper != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+     let fade = CATransition()
+     fade.type = .fade
+     fade.duration = 0.45
+     wallpaper.layer?.add(fade, forKey: "wallpaper")
+    }
+    wallpaper.layer?.contents = image
+    model.startPageWallpaper = image
+    displayedWallpaper = url
+   }
+  }
+  shade.layer?.backgroundColor = NSColor.black.withAlphaComponent(prefs.shade).cgColor
+  model.startPageDarkInk = WallpaperImage.clockNeedsDarkInk(model.startPageWallpaper, shade: prefs.shade)
+  wallpaperTimer?.invalidate()
+  wallpaperTimer = nil
+  if builtin, let next = prefs.wallpaperPreset.nextChange(after: now, season: prefs.wallpaperSeason) {
+   let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in
+    MainActor.assumeIsolated { self?.refreshWallpaper() }
+   }
+   RunLoop.main.add(timer, forMode: .common)
+   wallpaperTimer = timer
+  }
  }
  func updateStartVisibility() {
   let onScreen = windowIsShown
@@ -566,17 +847,96 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   let visible = onScreen && !isPageFullscreen && model.current?.isNewTab == true && model.current?.blockedHost == nil && window.occlusionState.contains(.visible)
   if model.startPageVisible != visible { model.startPageVisible = visible }
  }
+ // Sample one spring for both the rail and the native page edge. Reversing
+ // a click starts from the actual displayed width, even halfway through.
+ private func updateRailMotion() {
+  let visible = model.miniAppRailVisible
+  let target = visible ? railWidth : 0
+  let previous = railTarget
+  railTarget = (model.profile, visible)
+  guard previous?.profile == model.profile, windowIsShown, !isPageFullscreen,
+        !model.isTransitioning, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+   finishRailMotion(at: target)
+   return
+  }
+  guard previous?.visible != visible else { return }
+  railStart = (CACurrentMediaTime(), railExtent)
+  if railDisplayLink == nil {
+   let link = window.displayLink(target: self, selector: #selector(stepRail(_:)))
+   railDisplayLink = link
+   link.add(to: .main, forMode: .common)
+  }
+ }
+ private func finishRailMotion(at width: CGFloat) {
+  railDisplayLink?.invalidate()
+  railDisplayLink = nil
+  railStart = nil
+  railExtent = width
+ }
+ @objc private func stepRail(_ link: CADisplayLink) {
+  guard let start = railStart, link === railDisplayLink else { return }
+  let elapsed = max(0, link.targetTimestamp - start.time)
+  let target = model.miniAppRailVisible ? railWidth : 0
+  let value = BrowserMotion.spring.value(fromValue: start.width, toValue: target, initialVelocity: 0, time: elapsed)
+  if elapsed >= BrowserMotion.spring.settlingDuration || (target == 0 && value <= 0) {
+   finishRailMotion(at: target)
+  } else {
+   let scale = window.backingScaleFactor
+   let next = (value * scale).rounded() / scale
+   guard next != railExtent else { return }
+   railExtent = next
+  }
+  layout()
+ }
+
+ // Chromium surfaces are child windows. Float the same rail above them without
+ // changing the web viewport, the active tab or the keyboard focus.
+ private func positionMiniAppRail(in root: NSView, height: CGFloat) {
+  let bounds = NSRect(x: 0, y: 0, width: railWidth, height: max(1, height))
+  let frame = bounds.offsetBy(dx: railExtent - railWidth, dy: 0)
+  guard railOverlaysPage, windowIsShown, !isPageFullscreen else {
+   if let panel = noticePanel {
+    noticePanel = nil
+    window.removeChildWindow(panel)
+    panel.orderOut(nil)
+    appRail.removeFromSuperview()
+    root.addSubview(appRail)
+   }
+   appRail.isHidden = railExtent == 0 || isPageFullscreen
+   appRail.frame = frame
+   return
+  }
+  let target = window.convertToScreen(root.convert(bounds, to: nil))
+  let panel = noticePanel ?? MiniAppNoticePanel(frame: target)
+  panel.appearance = window.appearance
+  if panel.frame != target { panel.setFrame(target, display: true) }
+  appRail.isHidden = false
+  appRail.frame = frame
+  if noticePanel == nil {
+   noticePanel = panel
+   appRail.removeFromSuperview()
+   appRail.wantsLayer = true
+   panel.contentView?.addSubview(appRail)
+   window.addChildWindow(panel, ordered: .above)
+  }
+  if let surface = window.childWindows?.last(where: { $0.isVisible && TAEngineOwnsSurface(Unmanaged.passUnretained($0).toOpaque()) }) {
+   panel.order(.above, relativeTo: surface.windowNumber)
+  }
+ }
  func layout() {
   updateStartVisibility()
   findController?.validate()
   guard let root = window.contentView else { return }
+  updateRailMotion()
   let rail = appRailWidth
   let tabSidebar = tabSidebarWidth
   let leftID = model.leftMiniAppID, rightID = model.rightMiniAppID
   let hasPanel = leftID != nil || rightID != nil
   // Keep both websites usable when the tab sidebar and an auxiliary page are
   // open together. Release this constraint as soon as either panel closes.
-  let minimumWidth = max(760, rail + tabSidebar + (hasPanel ? CGFloat(MiniApp.minimumWidth) + minimumPageWidth : 0))
+  // Spring overshoot must never resize the browser window.
+  let reserved = model.miniApps.showRail ? railWidth : 0
+  let minimumWidth = max(760, reserved + tabSidebar + (hasPanel ? CGFloat(MiniApp.minimumWidth) + minimumPageWidth : 0))
   let minimum = NSSize(width: minimumWidth, height: 540)
   if window.minSize != minimum { window.minSize = minimum }
   if root.bounds.width < minimumWidth, !isPageFullscreen,
@@ -587,10 +947,13 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   let b = root.bounds, width = b.width, height = b.height
   if model.windowWidth != width { model.windowWidth = width }
   if let fullscreen = pageFullscreen, isVisiblePage(fullscreen) {
+   miniAppMotion.reset()
+   positionMiniAppRail(in: root, height: height)
    for view in [toolbar, newtab, sidebar, appRail, leftDivider, rightDivider] as [NSView] { view.isHidden = true }
    auxiliaryThreatWarning?.isHidden = true
    pageBacking.frame = b; pageBacking.isHidden = false
-   pageBackdrop.layout(page: b, chrome: [])
+   wallpaper.isHidden = true; shade.isHidden = true
+   pageBackdrop.layout(page: b, enabled: false)
    visibleLeftPanelWidth = 0; visibleRightPanelWidth = 0
    let rect = window.convertToScreen(root.convert(b, to: nil))
    for instance in model.liveInstances where instance.id != model.engineControlID {
@@ -602,7 +965,13 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   toolbar.isHidden = false
   let top = CGFloat(model.chromeHeight)
   toolbar.frame = NSRect(x: 0, y: height - top, width: width, height: top)
-  wallpaper.frame = b; shade.frame = b
+  let pane = (leftID ?? rightID).flatMap { id -> MiniAppMotion.Pane? in
+   let page = model.chatOpen ? model.chatPanelInstance.id : model.miniAppPages[id]?.id
+   return page.map { .init(page: $0, button: rightID != nil ? .assistant : .site(id)) }
+  }
+  miniAppMotion.update(pane, in: window,
+                       animate: windowIsShown && !model.closing && !model.isTransitioning && fullscreenTransition == nil,
+                       hidingRail: !model.miniApps.showRail)
   let panelLimit = maximumPanelWidth(in: width)
   func panelWidth(_ id: String?) -> CGFloat {
    guard let id else { return 0 }
@@ -615,19 +984,19 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   visibleLeftPanelWidth = miniWidth; visibleRightPanelWidth = right
   let content = NSRect(x: left, y: 0, width: max(1, width - left - right), height: max(1, height - top))
   let mainBlocked = model.current?.blockedHost != nil
-  pageBacking.frame = content; pageBacking.isHidden = model.current?.isNewTab == true || mainBlocked
-  newtab.frame = content; newtab.isHidden = model.current?.isNewTab != true && !mainBlocked
-  appRail.isHidden = !model.miniApps.showRail; appRail.frame = NSRect(x: 0, y: 0, width: rail, height: height - top)
+  let startPage = model.current?.isNewTab == true && !mainBlocked
+  wallpaper.isHidden = !startPage; shade.isHidden = !startPage
+  let blur = model.usesPanelBlur(reduceTransparency: NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency)
+  if startPage {
+   wallpaper.frame = blur ? b : content
+   shade.frame = wallpaper.frame
+  }
+  pageBackdrop.layout(page: content, enabled: blur)
+  pageBacking.frame = content; pageBacking.isHidden = startPage || mainBlocked
+  newtab.frame = content; newtab.isHidden = !startPage && !mainBlocked
   leftDivider.isHidden = miniWidth == 0; leftDivider.frame = NSRect(x: rail + miniWidth - dividerWidth, y: 0, width: dividerWidth, height: height - top)
   rightDivider.isHidden = right == 0; rightDivider.frame = NSRect(x: width - right, y: 0, width: dividerWidth, height: height - top)
   sidebar.isHidden = !model.preferences.sidebar; sidebar.frame = NSRect(x: rail + miniWidth, y: 0, width: tabSidebar, height: height - top)
-  var chrome = [toolbar.frame, appRail.isHidden ? .zero : appRail.frame, sidebar.isHidden ? .zero : sidebar.frame, leftDivider.isHidden ? .zero : leftDivider.frame, rightDivider.isHidden ? .zero : rightDivider.frame]
-  // Keep the common page blur underneath every website surface as well, so
-  // native corner cutouts and compositor creation can never expose wallpaper.
-  if model.current?.isNewTab == false { chrome.append(content) }
-  if miniWidth > 0 { chrome.append(NSRect(x: rail, y: 0, width: miniWidth, height: height - top)) }
-  if right > 0 { chrome.append(NSRect(x: width - right, y: 0, width: right, height: height - top)) }
-  pageBackdrop.layout(page: content, chrome: chrome)
   let screen = root.convert(content, to: nil); let rect = window.convertToScreen(screen)
   for t in model.tabs where t.live { TAEnginePlace(t.id, rect.minX, rect.minY, rect.width, rect.height, t.id == model.selected && !t.isNewTab && !mainBlocked) }
   let leftPanel = NSRect(x: rail, y: 0, width: max(1, miniWidth - dividerWidth), height: max(1, height - top))
@@ -636,12 +1005,14 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
    if id == leftID || id == rightID {
     let panel = window.convertToScreen(root.convert(id == rightID ? rightPanel : leftPanel, to: nil))
     TAEnginePlace(page.id, panel.minX, panel.minY, panel.width, panel.height, page.blockedHost == nil)
-   } else { TAEnginePlace(page.id, 0, 0, id == "__writer" ? 1000 : 1, id == "__writer" ? 800 : 1, false) }
+   } else if id == "__writer" { TAEnginePlace(page.id, 0, 0, 1000, 800, false) }
+   else { miniAppMotion.hide(page.id) }
   }
   if model.chatOpen {
    let panel = window.convertToScreen(root.convert(model.chatInMiniApp ? leftPanel : rightPanel, to: nil))
    TAEnginePlace("panel-\(model.profile)", panel.minX, panel.minY, panel.width, panel.height, model.chatBlockedHost == nil)
-  } else { TAEnginePlace("panel-\(model.profile)", 0, 0, 1, 1, false) }
+  } else { miniAppMotion.hide(model.chatPanelInstance.id) }
+  miniAppMotion.didLayout(in: window)
   if let host = model.auxiliaryThreatHost, miniWidth > 0 || right > 0 {
    let view = ThreatWarningView(host: host) { [weak model] in model?.dismissAuxiliaryThreatWarning() }
    if let existing = auxiliaryThreatWarning {
@@ -654,6 +1025,7 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
    auxiliaryThreatWarning?.frame = miniWidth > 0 ? leftPanel : rightPanel
    auxiliaryThreatWarning?.isHidden = false
   } else { auxiliaryThreatWarning?.isHidden = true }
+  positionMiniAppRail(in: root, height: height - top)
  }
  func windowShouldClose(_ sender: NSWindow) -> Bool {
   guard !model.isTransitioning, !model.closing, model.nativeSheet == nil, !hasAttachedSheet else { return false }
@@ -675,29 +1047,18 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   return false
  }
  func showSettings() {
-  if model.settingsWindow == nil { let settings = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 860, height: 650), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false); settings.title = "Настройки TAIGA"; settings.isReleasedWhenClosed = false; settings.contentView = NSHostingView(rootView: SettingsView(model: model)); settings.center(); model.settingsWindow = settings }
-  updateAppearance(); model.settingsWindow?.makeKeyAndOrderFront(nil)
- }
- var bookmarksWindow: NSWindow?
- func showBookmarks() {
-  if bookmarksWindow == nil {
-   let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 520), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-   panel.title = "Закладки TAIGA"; panel.isReleasedWhenClosed = false; panel.minSize = NSSize(width: 740, height: 440)
-   panel.contentView = NSHostingView(rootView: BookmarksView(model: model)); panel.center(); bookmarksWindow = panel
+  if model.settingsWindow == nil {
+   let settings = NSWindow.browserPanel(title: "Настройки TAIGA", size: .init(width: 1010, height: 736), on: window.screen)
+   settings.identifier = .init("taiga.settings")
+   settings.contentView = NSHostingView(rootView: SettingsView(model: model))
+   model.settingsWindow = settings
   }
-  bookmarksWindow?.appearance = window.appearance; bookmarksWindow?.makeKeyAndOrderFront(nil)
+  updateAppearance(); model.settingsWindow?.showBrowserPanel()
  }
- var downloadsWindow: NSWindow?
+ func showBookmarks() { model.showLibrary(.bookmarks) }
  lazy var taskManager = TaskManagerController(model: model)
+ func showDownloads() { model.showLibrary(.downloads) }
  private var tabGroupMenu: NSMenu?
- func showDownloads() {
-  if downloadsWindow == nil {
-   let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 420), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-   panel.title = "Загрузки TAIGA"; panel.isReleasedWhenClosed = false
-   panel.contentView = NSHostingView(rootView: DownloadsView(model: model)); panel.center(); downloadsWindow = panel
-  }
-  downloadsWindow?.appearance = window.appearance; downloadsWindow?.makeKeyAndOrderFront(nil)
- }
  func buildMenu() {
   let menu = NSMenu(); let appItem = NSMenuItem(); menu.addItem(appItem); let appMenu = NSMenu(); appItem.submenu = appMenu
   appMenu.addItem(withTitle: "Настройки TAIGA…", action: #selector(settingsAction), keyEquivalent: ",").target = self
@@ -768,12 +1129,20 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   bookmarks.addItem(withTitle: "Добавить в закладки", action: #selector(bookmarkAction), keyEquivalent: "d").target = self
   let bookmarkAll = bookmarks.addItem(withTitle: "Добавить все вкладки в закладки…", action: #selector(bookmarkAllAction), keyEquivalent: "d"); bookmarkAll.keyEquivalentModifierMask = [.command, .shift]; bookmarkAll.target = self
   let bookmarkBar = bookmarks.addItem(withTitle: "Показать или скрыть панель закладок", action: #selector(bookmarkBarAction), keyEquivalent: "b"); bookmarkBar.keyEquivalentModifierMask = [.command, .shift]; bookmarkBar.target = self
+  func localize(_ menu: NSMenu) {
+   menu.title = BrowserUI.string(menu.title)
+   for item in menu.items {
+    item.title = BrowserUI.string(item.title)
+    if let submenu = item.submenu { localize(submenu) }
+   }
+  }
+  localize(menu)
   NSApp.mainMenu = menu
  }
  func menuNeedsUpdate(_ menu: NSMenu) {
   guard menu === tabGroupMenu else { return }
   menu.removeAllItems()
-  let ungrouped = menu.addItem(withTitle: "Вкладки окна", action: #selector(selectGroupAction(_:)), keyEquivalent: ""); ungrouped.target = self; ungrouped.state = model.activeGroup == nil ? .on : .off; ungrouped.representedObject = ""
+  let ungrouped = menu.addItem(withTitle: BrowserUI.string("Вкладки окна"), action: #selector(selectGroupAction(_:)), keyEquivalent: ""); ungrouped.target = self; ungrouped.state = model.activeGroup == nil ? .on : .off; ungrouped.representedObject = ""
   for group in model.tabGroups {
    let item = menu.addItem(withTitle: group.title, action: #selector(selectGroupAction(_:)), keyEquivalent: "")
    item.target = self; item.representedObject = group.id; item.state = model.activeGroup == group.id ? .on : .off
@@ -866,7 +1235,7 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
  @objc func openFileAction() {
   guard canRunBrowserCommands, !model.isTransitioning else { return }
   let panel = NSOpenPanel()
-  panel.title = "Открыть в TAIGA"; panel.prompt = "Открыть"
+  panel.title = BrowserUI.string("Открыть в TAIGA"); panel.prompt = BrowserUI.string("Открыть")
   panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
   panel.beginSheetModal(for: window) { [weak self] response in
    guard response == .OK, let self, !self.model.isTransitioning else { return }
@@ -908,14 +1277,14 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   guard let findController, !findController.query.isEmpty else { findAction(); return }
   findController.show(); findController.search(next: true, forward: forward)
  }
- @objc func historyAction() { guard canRunBrowserCommands else { return }; window.makeKeyAndOrderFront(nil); model.tabHistoryPopoverOpen = false; model.historyPopoverOpen = true }
+ @objc func historyAction() { guard canRunBrowserCommands else { return }; model.showLibrary(.history) }
  @objc func downloadsAction() { guard canRunBrowserCommands else { return }; showDownloads() }
  @objc func bookmarksAction() { guard canRunBrowserCommands else { return }; showBookmarks() }
  @objc func homeAction() { guard canRunBrowserCommands else { return }; model.openHomePage() }
  @objc func bookmarkAction() { guard canRunBrowserCommands else { return }; model.bookmark() }
  private func isAuxiliaryWindow(_ candidate: NSWindow?) -> Bool {
   guard let candidate else { return false }
-  return candidate === model.settingsWindow || candidate === bookmarksWindow || candidate === downloadsWindow ||
+  return candidate === model.settingsWindow ||
    ["taiga.developer-tools", "taiga.task-manager", "taiga.screenshot"].contains(candidate.identifier?.rawValue ?? "")
  }
  var canRunBrowserCommands: Bool { !isAuxiliaryWindow(NSApp.keyWindow) && model.nativeSheet == nil && !hasAttachedSheet }
@@ -945,7 +1314,7 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
   if item.action == #selector(adjustPanelWidthAction(_:)) { return panelWidthAdjustment(by: item.tag) != nil }
   return canRunBrowserCommands
  }
- var hasAttachedSheet: Bool { NSApp.keyWindow?.sheetParent != nil || NSApp.modalWindow != nil || window.attachedSheet != nil || bookmarksWindow?.attachedSheet != nil || model.settingsWindow?.attachedSheet != nil || downloadsWindow?.attachedSheet != nil }
+ var hasAttachedSheet: Bool { NSApp.keyWindow?.sheetParent != nil || NSApp.modalWindow != nil || window.attachedSheet != nil || model.settingsWindow?.attachedSheet != nil }
  func cancelAttachedSheet() {
   if let nativeSheet = model.nativeSheet { nativeSheet.dismiss(); return }
   if let panel = NSApp.keyWindow as? NSSavePanel { panel.cancel(nil); return }
@@ -954,9 +1323,8 @@ extension Notification.Name { static let taigaFocusAddress = Notification.Name("
  @objc func closeAction() {
   if model.nativeSheet != nil || hasAttachedSheet { cancelAttachedSheet(); return }
   if findController?.isKeyWindow == true { findController?.close() }
-  else if model.settingsWindow?.isKeyWindow == true { model.settingsWindow?.orderOut(nil) }
-  else if downloadsWindow?.isKeyWindow == true { downloadsWindow?.close() }
-  else if bookmarksWindow?.isKeyWindow == true { bookmarksWindow?.close() }
+  else if model.settingsWindow?.isKeyWindow == true { model.settingsWindow?.hideBrowserPanel() }
+  else if model.library != nil, !isAuxiliaryWindow(NSApp.keyWindow) { model.dismissLibrary() }
   else if let key = NSApp.keyWindow, key != window, !TAEngineOwnsSurface(Unmanaged.passUnretained(key).toOpaque()) {
    if key.styleMask.contains(.closable) { key.performClose(nil) }
    else {

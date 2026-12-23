@@ -175,18 +175,18 @@ private struct SearchEngineRemoval {
       Text(row.url).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
      }
      Spacer()
-     Menu {
-      Button("Использовать по умолчанию") { command("default", row: row, scope: scope) }.disabled(row.default || !row.canBeDefault)
-      Button("Изменить…") { error = ""; editor = SearchEngineEdit(profile: model.profile, scopeID: scope, engine: row, name: row.name, keyword: row.keyword, url: row.url) }.disabled(!row.canBeEdited)
-      Button("Удалить…", role: .destructive) { if let scope { removing = SearchEngineRemoval(engine: row, scopeID: scope) } }.disabled(!row.canBeRemoved || row.default)
-     } label: { Image(systemName: "ellipsis") }.menuStyle(.borderlessButton).fixedSize().disabled(model.coreSettingsBusy)
+     SpringMenu { closeMenu in
+      Button("Использовать по умолчанию") { closeMenu(); command("default", row: row, scope: scope) }.disabled(row.default || !row.canBeDefault)
+      Button("Изменить…") { closeMenu(); error = ""; editor = SearchEngineEdit(profile: model.profile, scopeID: scope, engine: row, name: row.name, keyword: row.keyword, url: row.url) }.disabled(!row.canBeEdited)
+      Button("Удалить…", role: .destructive) { closeMenu(); if let scope { removing = SearchEngineRemoval(engine: row, scopeID: scope) } }.disabled(!row.canBeRemoved || row.default)
+     } label: { Image(systemName: "ellipsis") }.fixedSize().disabled(model.coreSettingsBusy)
     }
    }
    HStack { Button("Добавить поисковую систему…") { error = ""; editor = SearchEngineEdit(profile: model.profile, scopeID: nil, engine: nil, name: "", keyword: "", url: "") }; Button("Обновить список") { Task { _ = await run(["operation": "list"]) } }; if model.coreSettingsBusy { ProgressView().controlSize(.small) } }.disabled(model.coreSettingsBusy || !model.extensionsReady || AppConfiguration.isPrivate)
    Text("Для поиска по сайту введи его ключевое слово в адресную строку и нажми Tab. В адресе поиска %s заменяется запросом.").font(.caption).foregroundStyle(.secondary)
    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary) }
   }.task(id: model.profile + String(model.extensionsReady)) { snapshot = nil; editor = nil; removing = nil; if model.extensionsReady && !AppConfiguration.isPrivate { _ = await run(["operation": "list"]) } }
-   .sheet(item: $editor) { edit in
+   .springSheet(item: $editor) { edit in
     SearchEngineEditor(value: edit, busy: model.coreSettingsBusy, error: error, cancel: { editor = nil }, save: save)
    }
    .alert("Удалить поисковую систему?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing) { item in
@@ -203,13 +203,13 @@ private struct SearchEngineRemoval {
  let save: (SearchEngineEdit) -> Void
  var body: some View {
   VStack(alignment: .leading, spacing: 16) {
-   Text(value.engine == nil ? "Добавить поиск" : "Изменить поиск").font(.title2)
+   PanelHeading(title: value.engine == nil ? "Добавить поиск" : "Изменить поиск", symbol: "magnifyingglass", color: .blue, compact: true)
    TextField("Название", text: $value.name).textFieldStyle(.roundedBorder)
    TextField("Ключевое слово", text: $value.keyword).textFieldStyle(.roundedBorder)
    TextField("Адрес поиска с %s вместо запроса", text: $value.url).textFieldStyle(.roundedBorder).disabled(value.engine?.urlLocked == true)
    Text("Например: https://example.com/search?q=%s").font(.caption).foregroundStyle(.secondary)
    if !error.isEmpty { Text(error).font(.callout).foregroundStyle(.red) }
    HStack { Spacer(); Button("Отмена", action: cancel).keyboardShortcut(.cancelAction); Button("Сохранить") { save(value) }.keyboardShortcut(.defaultAction).disabled(value.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || value.url.isEmpty) }
-  }.padding(24).frame(width: 520).disabled(busy)
+  }.padding(24).frame(width: 520).panelBackground().disabled(busy)
  }
 }

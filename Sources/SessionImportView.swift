@@ -24,8 +24,8 @@ struct SessionImportButton: View {
  private func chooseFile(kind: SessionImportKind) {
   guard let window = model.settingsWindow else { return }
   let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = false
-  panel.title = "Перенос вкладок"
-  panel.message = "Выбери файл \(kind.filePrefix) или папку Sessions исходного браузера."
+  panel.title = BrowserUI.string("Перенос вкладок")
+  panel.message = String(format: BrowserUI.string("Выбери файл %@ или папку Sessions исходного браузера."), kind.filePrefix)
   panel.beginSheetModal(for: window) { response in if response == .OK, let source = panel.url { prepare(source, kind: kind) } }
  }
  var body: some View {
@@ -35,17 +35,14 @@ struct SessionImportButton: View {
     Text("Читаю сохранённые вкладки…").font(.caption)
     Spacer(); Button("Отмена") { cancel() }
    } else {
-    Menu {
-     Button("Открытые вкладки из Яндекса…") { prepare(SessionImportStore.yandexSessions) }
-     Button("Недавно закрытые из Яндекса…") { prepare(SessionImportStore.yandexSessions, kind: .closed) }
-     Divider()
-     Button("Открытые вкладки из файла…") { chooseFile(kind: .open) }
-     Button("Недавно закрытые из файла…") { chooseFile(kind: .closed) }
-    } label: { Label("Перенести вкладки…", systemImage: "square.and.arrow.down") }
+    SpringMenu(width: 285) { closeMenu in
+     Button("Открытые вкладки из файла…") { closeMenu(); chooseFile(kind: .open) }
+     Button("Недавно закрытые из файла…") { closeMenu(); chooseFile(kind: .closed) }
+    } label: { Label("Вкладки", systemImage: "square.and.arrow.down") }
      .disabled(model.sessionStoreError != nil)
    }
   }
-  .sheet(item: $preview) { SessionImportSheet(model: model, preview: $0) }
+  .springSheet(item: $preview) { SessionImportSheet(model: model, preview: $0) }
   .alert("Перенос вкладок", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) { Button("OK") { error = "" } } message: { Text(error) }
   .onChange(of: model.profile) { cancel(); preview = nil }
   .onDisappear { cancel(); preview = nil }
@@ -65,7 +62,7 @@ private struct SessionImportSheet: View {
   let closed = preview.kind == .closed
   let remainingSpace = max(0, ClosedTabHistory.capacity - preview.destinationTabIDs.count)
   VStack(alignment: .leading, spacing: 12) {
-   Text(closed ? "Перенос недавно закрытых вкладок" : "Перенос открытых вкладок").font(.headline)
+   PanelHeading(title: closed ? "Перенос недавно закрытых вкладок" : "Перенос открытых вкладок", symbol: "square.stack", color: .blue, compact: true)
    Text("Профиль: \(BrowserModel.profiles.first { $0.0 == preview.profile }?.1 ?? preview.profile)")
    Text(preview.source.path).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
    Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 6) {
@@ -105,7 +102,7 @@ private struct SessionImportSheet: View {
      do { try model.commitSessionImport(preview, tabIDs: selected); dismiss() } catch { self.error = error.localizedDescription }
     }.keyboardShortcut(.defaultAction).disabled(selected.isEmpty || (closed && selected.count > remainingSpace))
    }
-  }.padding(24).frame(width: 570)
+  }.padding(24).frame(width: 570).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

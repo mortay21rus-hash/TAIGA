@@ -31,22 +31,16 @@ struct HistoryImportButton: View {
   guard let window = model.settingsWindow else { return }
   let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
   panel.title = downloads ? "Перенос списка загрузок" : "Перенос истории"
-  panel.message = "Выбери файл History после обычного закрытия исходного браузера. Сначала откроется предварительный просмотр."
+  panel.message = BrowserUI.string("Выбери файл History после обычного закрытия исходного браузера. Сначала откроется предварительный просмотр.")
   panel.beginSheetModal(for: window) { response in if response == .OK, let source = panel.url { prepare(source, downloads: downloads) } }
  }
  var body: some View {
   VStack(alignment: .leading, spacing: 8) {
    if busy { HStack { ProgressView().controlSize(.small); Text("Читаю историю…"); Spacer(); Button("Отмена") { cancel() } } }
    else {
-    Menu {
-     Button("Из Яндекс Браузера…") { prepare(SessionImportStore.yandexSessions.deletingLastPathComponent().appendingPathComponent("History")) }
-     Button("Из файла History…") { chooseFile() }
-    } label: { Label("Перенести историю посещений…", systemImage: "clock.arrow.circlepath") }
+    Button("История посещений…", systemImage: "clock.arrow.circlepath") { chooseFile() }
      .disabled(!model.engine.features.historyImport || model.historyImportBusy)
-    Menu {
-     Button("Из Яндекс Браузера…") { prepare(SessionImportStore.yandexSessions.deletingLastPathComponent().appendingPathComponent("History"), downloads: true) }
-     Button("Из файла History…") { chooseFile(downloads: true) }
-    } label: { Label("Перенести список загрузок…", systemImage: "arrow.down.circle") }
+    Button("Список загрузок…", systemImage: "arrow.down.circle") { chooseFile(downloads: true) }
    }
    if let job = model.historyImportJob {
     Text("Профиль: \(BrowserModel.profiles.first { $0.0 == job.profile }?.1 ?? job.profile)").font(.caption).foregroundStyle(.secondary)
@@ -57,8 +51,8 @@ struct HistoryImportButton: View {
     }
    }
   }
-  .sheet(item: $preview) { HistoryImportSheet(model: model, preview: $0) }
-  .sheet(item: $downloadPreview) { DownloadImportSheet(model: model, preview: $0) }
+  .springSheet(item: $preview) { HistoryImportSheet(model: model, preview: $0) }
+  .springSheet(item: $downloadPreview) { DownloadImportSheet(model: model, preview: $0) }
   .alert("Перенос истории", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) { Button("OK") { error = "" } } message: { Text(error) }
   .onChange(of: model.profile) { cancel(); preview = nil; downloadPreview = nil }
   .onDisappear { cancel(); preview = nil; downloadPreview = nil }
@@ -73,7 +67,7 @@ private struct DownloadImportSheet: View {
  var body: some View {
   let changes = model.downloadImportChanges(preview)
   VStack(alignment: .leading, spacing: 12) {
-   Text("Перенос списка загрузок").font(.headline)
+   PanelHeading(title: "Перенос списка загрузок", symbol: "arrow.down.to.line", color: .blue, compact: true)
    Text("Профиль «\(model.profileTitle)» · Найдено \(preview.snapshot.entries.count) · Новых \(changes.added)")
    Text(preview.snapshot.source.path).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
    Text("При переносе сохраняются даты, статусы, пути к файлам и сайты загрузки.").font(.callout)
@@ -89,7 +83,7 @@ private struct DownloadImportSheet: View {
      catch { self.error = error.localizedDescription }
     }.keyboardShortcut(.defaultAction)
    }
-  }.padding(24).frame(width: 510)
+  }.padding(24).frame(width: 510).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }
@@ -102,7 +96,7 @@ private struct HistoryImportSheet: View {
  @State private var dialogID = UUID()
  var body: some View {
   VStack(alignment: .leading, spacing: 12) {
-   Text("Перенос истории посещений").font(.headline)
+   PanelHeading(title: "Перенос истории посещений", symbol: "clock.arrow.circlepath", color: .indigo, compact: true)
    Text("Профиль: \(BrowserModel.profiles.first { $0.0 == preview.profile }?.1 ?? preview.profile)")
    Text(preview.snapshot.source.path).font(.caption).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
    Text("Адресов: \(preview.snapshot.pages.count) · Отдельных посещений: \(preview.snapshot.visits.count)")
@@ -115,7 +109,7 @@ private struct HistoryImportSheet: View {
    if preview.snapshot.skippedPages > 0 || preview.snapshot.skippedVisits > 0 { Text("Пропущено неподдерживаемых адресов: \(preview.snapshot.skippedPages), посещений: \(preview.snapshot.skippedVisits)").font(.caption).foregroundStyle(.secondary) }
    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.red) }
    HStack { Spacer(); Button("Отмена") { dismiss() }.keyboardShortcut(.cancelAction); Button("Перенести") { do { try model.startHistoryImport(preview); dismiss() } catch { self.error = error.localizedDescription } }.keyboardShortcut(.defaultAction) }
-  }.padding(24).frame(width: 570)
+  }.padding(24).frame(width: 570).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

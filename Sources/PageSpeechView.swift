@@ -4,7 +4,7 @@ struct PageSpeechView: View {
  @Bindable var controller: PageSpeechController
  var body: some View {
   VStack(alignment: .leading, spacing: 16) {
-   Label("Озвучивание страницы", systemImage: "speaker.wave.2").font(.headline)
+   PanelHeading(title: "Озвучивание страницы", symbol: "speaker.wave.2.fill", color: .purple, compact: true)
    if controller.state == .preparing { HStack { ProgressView().controlSize(.small); Text("Подготавливаем текст…") } }
    else {
     if !controller.title.isEmpty { Text(controller.title).font(.callout).lineLimit(2) }
@@ -26,6 +26,6 @@ struct PageSpeechView: View {
     }
    }
    Text("Озвучивается выделенный фрагмент или текст статьи. При смене страницы чтение останавливается.").font(.caption).foregroundStyle(.secondary)
-  }.padding(20).frame(width: 330).task { try? await controller.prepare() }
+  }.padding(20).frame(width: 350).panelBackground().task { try? await controller.prepare() }
  }
 }

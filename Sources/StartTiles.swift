@@ -40,15 +40,15 @@ enum StartTileFailure: LocalizedError {
  }
 }
 
-struct YandexTabloSnapshot: Equatable, Sendable {
+struct TabloSnapshot: Equatable, Sendable {
  let tiles: [StartTile]
  let skipped: Int
 }
 
-enum YandexTabloImport {
+enum TabloImport {
  static let maximumBytes = 8 * 1024 * 1024
 
- static func parse(_ data: Data) throws -> YandexTabloSnapshot {
+ static func parse(_ data: Data) throws -> TabloSnapshot {
   guard data.count <= maximumBytes else { throw StartTileFailure.tooLarge }
   var reader = TabloWire(data), version: UInt64?, tiles: [StartTile] = [], skipped = 0
   while let field = try reader.next() {

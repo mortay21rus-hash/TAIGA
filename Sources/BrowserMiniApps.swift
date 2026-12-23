@@ -11,7 +11,45 @@ extension BrowserModel {
  func pageForControl(_ id: String) -> BrowserTab? {
   tabs.first { $0.id == id } ?? miniAppPage(for: id)
  }
+ var miniAppRailVisible: Bool { miniApps.showRail || railNoticeID != nil }
+ func toggleMiniAppRail() {
+  guard !isTransitioning, !closing else { return }
+  if railNoticeID != nil { clearRailNotice(); coordinator?.layout(); return }
+  var next = miniApps
+  next.showRail.toggle()
+  do { try saveMiniApps(next) } catch { status = error.localizedDescription }
+ }
+ private func clearRailNotice() {
+  railNoticeTimeout?.cancel()
+  railNoticeTimeout = nil
+  if railNoticeID != nil, library?.anchor == .rail { dismissLibrary() }
+  railNoticeID = nil
+ }
+ private func updateMiniAppIcon(_ data: Data, app: MiniApp, page: BrowserTab) {
+  // Only live favicon updates count. Never compare a new document with the disk cache.
+  let baseline = miniAppBaseIcons[page.instance]
+  if baseline != nil, page.faviconData == data { return }
+  saveMiniAppIcon(data, id: app.id)
+  guard let baseline, !page.loading else {
+   miniAppBaseIcons[page.instance] = data
+   return
+  }
+  guard data != baseline, !miniApps.showRail, visibleMiniAppID != app.id,
+        !isTransitioning, !closing, !AppConfiguration.isPrivate else { return }
+  let wasVisible = railNoticeID != nil
+  railNoticeID = app.id
+  railNoticeTimeout?.cancel()
+  railNoticeTimeout = Task { [weak self] in
+   do { try await Task.sleep(for: .seconds(30)) } catch { return }
+   guard !Task.isCancelled, let self else { return }
+   self.clearRailNotice()
+   self.coordinator?.layout()
+  }
+  if !wasVisible { coordinator?.layout() }
+ }
  func loadMiniApps() {
+  clearRailNotice()
+  miniAppBaseIcons.removeAll()
   if AppConfiguration.isPrivate { miniApps.showRail = false; return }
   compactPageURLs = [:]; compactPagePreparing = []
   miniAppIcons = [:]; miniAppIconRevision = UUID()
@@ -26,6 +64,7 @@ extension BrowserModel {
   }
   if !AppConfiguration.isPrivate { try MiniAppStore.save(next, to: miniAppFile) }
   let visibilityChanged = miniApps.showRail != next.showRail
+  if visibilityChanged { clearRailNotice(); dismissLibrary() }
   miniApps = next; miniAppStoreError = nil
   if visibilityChanged, !miniAppOnRight, let id = activeMiniAppID, let page = miniAppPages[id] {
    if next.showRail { wakeMiniAppPage(page) }
@@ -60,6 +99,7 @@ extension BrowserModel {
   else { resumeMemoryPage(page) }
  }
  func openMiniApp(_ id: String, onRight: Bool = false) throws {
+  dismissLibrary()
   guard !isTransitioning, !closing else { throw MiniAppError(message: "Дождись смены профиля.") }
   guard nativeSheet == nil, coordinator?.hasAttachedSheet != true else { throw MiniAppError(message: "Закрой диалоговое окно перед открытием мини-приложения.") }
   guard let app = miniApps.websiteApps.first(where: { $0.id == id }) else { throw MiniAppError(message: "Мини-приложение удалено.") }
@@ -77,13 +117,17 @@ extension BrowserModel {
   }
   cancelVoiceAttempt(); chatOpen = false; miniAppOnRight = onRight; activeMiniAppID = id
   let page = ensureMiniAppPage(app)
-  wakeMiniAppPage(page)
+  if !onRight, railNoticeID != nil {
+   var next = miniApps
+   next.showRail = true
+   try saveMiniApps(next)
+  } else { wakeMiniAppPage(page) }
   setMiniAppBackground(id, enabled: true)
   focusedAuxiliary = page.instance; chatVoiceAfterBootstrap = false
   coordinator?.layout()
  }
  func toggleMiniApp(_ id: String) {
-  if activeMiniAppID == id && !miniAppOnRight { hideMiniApp(id) }
+  if visibleMiniAppID == id && !miniAppOnRight { hideMiniApp(id) }
   else { do { try openMiniApp(id) } catch { status = error.localizedDescription } }
  }
  private func hideMiniApp(_ id: String) {
@@ -110,7 +154,9 @@ extension BrowserModel {
  }
  func finishRemovingMiniApp(_ id: String) throws {
   try saveMiniApps(miniApps.removing(id))
-  miniAppPages.removeValue(forKey: id); pendingMiniAppRemoval.remove(id)
+  if let page = miniAppPages.removeValue(forKey: id) { miniAppBaseIcons[page.instance] = nil }
+  if railNoticeID == id { clearRailNotice() }
+  pendingMiniAppRemoval.remove(id)
   if activeMiniAppID == id { activeMiniAppID = nil }; coordinator?.layout()
  }
  func miniAppClosed(_ instance: BrowserInstance, cancelled: Bool, unloaded: Bool = false) -> Bool {
@@ -118,6 +164,8 @@ extension BrowserModel {
   if cancelled { pendingMiniAppRemoval.remove(item.key); activeMiniAppID = item.key; chatOpen = false }
   else {
    if item.key == "__writer" { miniAppPages.removeValue(forKey: item.key) }
+   miniAppBaseIcons[instance] = nil
+   if railNoticeID == item.key { clearRailNotice() }
    item.value.controlWake?.cancel()
    item.value.live = false; item.value.frozen = false; item.value.retainedDiscarded = false
    item.value.capturing = false; item.value.restorePosition = nil; item.value.generation = UUID().uuidString
@@ -149,7 +197,9 @@ extension BrowserModel {
   case "created": prepareCompactPage(page.instance); coordinator?.layout()
   case "navigation":
    switch event["phase"] as? String {
-   case "document": page.retainedDiscarded = false
+   case "document":
+    miniAppBaseIcons[page.instance] = nil
+    page.retainedDiscarded = false
    case "request":
     page.documentRevision = UUID()
     resumeMemoryPage(page)
@@ -163,17 +213,27 @@ extension BrowserModel {
   case "url":
    guard page.blockedHost == nil else { return true }
    if event["value"] as? String == "about:blank", compactPageURLs[page.instance] != nil { return true }
-   if let url = event["value"] as? String { if URL(string: page.url)?.host != URL(string: url)?.host { page.favicon = nil; page.faviconData = nil }; page.url = url }
+   if let url = event["value"] as? String {
+    if URL(string: page.url)?.host != URL(string: url)?.host {
+     page.favicon = nil; page.faviconData = nil
+     miniAppBaseIcons[page.instance] = nil
+    }
+    page.url = url
+   }
   case "title": page.title = event["value"] as? String ?? page.title
   case "loading":
    page.loading = event["loading"] as? Bool ?? false; page.back = event["back"] as? Bool ?? false; page.forward = event["forward"] as? Bool ?? false
    if !page.loading { installMiniAppKeyboard(page.instance); coordinator?.installTextTools(page.instance) }
   case "capture": page.capturing = event["active"] as? Bool ?? true
   case "favicon":
-   if event["pageURL"] as? String == page.url, let encoded = event["data"] as? String, encoded.utf8.count <= 90_000,
+   if page.live, !page.retainedDiscarded, page.blockedHost == nil, closeCoordinator.intents[page.instance] == nil,
+      event["pageURL"] as? String == page.url, let encoded = event["data"] as? String, encoded.utf8.count <= 90_000,
       let data = Data(base64Encoded: encoded), data.count <= 65_536, let icon = NSImage(data: data) {
+    if let app = miniApps.apps.first(where: { miniAppPages[$0.id] === page }),
+       let host = URL(string: page.url)?.host, host == URL(string: app.url)?.host {
+     updateMiniAppIcon(data, app: app, page: page)
+    }
     page.faviconData = data; page.favicon = icon
-    if let app = miniApps.apps.first(where: { miniAppPages[$0.id] === page }), URL(string: page.url)?.host == URL(string: app.url)?.host { saveMiniAppIcon(data, id: app.id) }
    }
   case "error": page.error = event["value"] as? String; status = page.error ?? ""
   default: break
@@ -181,6 +241,7 @@ extension BrowserModel {
   return true
  }
  func openChat(voice: Bool = false, miniApp: Bool = false) {
+  dismissLibrary()
   guard !isTransitioning, closeCoordinator.intents[chatPanelInstance] == nil,
         nativeSheet == nil, coordinator?.hasAttachedSheet != true else { return }
   activeMiniAppID = nil; chatOpen = true
@@ -222,14 +283,13 @@ extension BrowserModel {
   if id == AssistantPreset.chatgpt.id { openChat(miniApp: !onRight) }
   else { try openMiniApp(id, onRight: onRight) }
  }
- func toggleAssistant(onRight: Bool) {
+ func toggleAssistant() {
   let id = miniApps.assistantID
-  let visible = onRight ? rightMiniAppID : leftMiniAppID
-  if visible == id {
+  if rightMiniAppID == id {
    if id == AssistantPreset.chatgpt.id { closeChatPane() }
    else { hideMiniApp(id) }
   } else {
-   do { try openAssistant(onRight: onRight) } catch { status = error.localizedDescription }
+   do { try openAssistant(onRight: true) } catch { status = error.localizedDescription }
   }
  }
  func resizeMiniApp(_ id: String, width: Double, commit: Bool = true) throws {
@@ -287,6 +347,7 @@ extension BrowserModel {
     next = try next.selectingAssistant(id)
    }
    try saveMiniApps(next)
+   if arguments["showRail"] as? Bool == false, railNoticeID != nil { clearRailNotice(); coordinator?.layout() }
   default: throw MiniAppError(message: "Неизвестная операция мини-приложений.")
   }
   let assistant = miniApps.assistant
@@ -302,7 +363,8 @@ extension BrowserModel {
    "inMiniApp": isChatGPT ? chatInMiniApp : leftMiniAppID == assistant.id,
    "width": MiniApp.panelWidth(assistant.width), "discarded": page?.retainedDiscarded == true,
   ]
-  return ["profile": profile, "showRail": miniApps.showRail, "preferVoice": miniApps.preferVoice,
+  return ["profile": profile, "showRail": miniApps.showRail, "railVisible": miniAppRailVisible, "railNoticeID": railNoticeID ?? "",
+          "preferVoice": miniApps.preferVoice,
           "chatWidth": MiniApp.panelWidth(miniApps.chatWidth), "active": activeMiniAppID ?? "", "assistant": assistantState,
           "assistantPresets": miniApps.assistantPresets.map { ["id": $0.id, "title": $0.title, "url": $0.url] },
           "apps": miniApps.apps.map { app in ["id": app.id, "title": app.title, "url": app.url, "width": MiniApp.panelWidth(app.width), "hasFavicon": miniAppIcons[app.id] != nil || miniAppPages[app.id]?.favicon != nil, "tab": miniAppPages[app.id]?.id ?? "miniapp-\(profile)-\(app.id)", "live": miniAppPages[app.id]?.live == true, "visible": visibleMiniAppID == app.id, "capturing": miniAppPages[app.id]?.capturing == true, "frozen": miniAppPages[app.id]?.frozen == true, "discarded": miniAppPages[app.id]?.retainedDiscarded == true, "startsInBackground": app.startsInBackground] as [String: Any] }]

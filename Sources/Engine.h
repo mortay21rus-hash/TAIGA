@@ -29,6 +29,7 @@ void TAEngineExitPageFullscreen(const char *tab);
 void TAEngineNavigate(const char *tab, const char *url);
 void TAEngineFind(const char *tab, const char *query, bool forward, bool next);
 void TAEngineAction(const char *tab, int action);
+void TAEngineSetDeveloperTheme(bool dark);
 bool TAEngineDeveloperTools(const char *tab, int operation, int x, int y);
 bool TAEngineHasDeveloperTools(const char *tab);
 void TAEngineSetSearchProvider(const char *profile, int provider);
@@ -65,6 +66,10 @@ bool TAEngineKeychainUIBlocked(void);
 // These operate on the browser UI thread. An invalid list preserves the prior one.
 int TAEngineReplaceThreatDomains(const char *bytes, int length);
 void TAEngineClearThreatDomains(void);
+int TAEngineReplaceTrackerDomains(const char *bytes, int length);
+void TAEngineClearTrackerDomains(void);
+// Caller frees the UTF-8 string. A null result keeps the original address.
+char *TAEngineCleanLink(const char *url);
 int TAEngineAuthorizeUpdate(const char *path);
 bool TAEngineDownloadAction(const char *profile, int id, int action);
 #ifdef __cplusplus

@@ -25,7 +25,11 @@ def check(command):
         return command('geometry', {'diagnostics': True})['toolbarBackdrop']
 
     def capture_settled(after):
-        state = backdrop()
+        geometry = command('geometry', {'diagnostics': True})
+        if next(window['occluded'] for window in geometry['nativeWindows'] if window['main']):
+            command('window', {'focus': True})
+            return None
+        state = geometry['toolbarBackdrop']
         if state['attempts'] > after and not state['capturePending'] and not state['captureInFlight']:
             return state
 
@@ -33,6 +37,8 @@ def check(command):
         command('cdp', {'tab': tab, 'method': 'Input.dispatchMouseEvent',
                         'params': {'type': kind, 'x': 130, 'y': 180, **parameters}})
 
+    assert not command('settings', {})['blurPanels'] and backdrop()['source'] == 'solid'
+    command('settings', {'blurPanels': True})
     wait_for(lambda: backdrop()['hasPageImage'])
     before = backdrop()
     after = before
@@ -66,8 +72,16 @@ def check(command):
     report['transitionImageReleased'] = not idle.get('hasTransitionImage', True)
 
     command('open', {'url': url})
+    command('window', {'focus': True})
     new_tab = wait_for(lambda: capture_settled(idle['attempts']))
     report['newTabReceivesOwnImage'] = new_tab['hasPageImage'] and new_tab['captures'] > idle['captures']
+    command('settings', {'blurPanels': False})
+    wait_for(lambda: not backdrop()['captureInFlight'])
+    stopped = backdrop()
+    assert stopped['source'] == 'solid' and not stopped['hasPageImage'] and not stopped['hasTransitionImage']
+    input_event('mouseWheel', deltaX=0, deltaY=120)
+    sleep(.8)
+    report['solidDisablesCaptures'] = backdrop()['attempts'] == stopped['attempts'] and not backdrop()['capturePending']
     return report
 
 
@@ -86,4 +100,4 @@ if __name__ == '__main__':
     assert result['unchangedCapturesSkipped'] >= 5
     assert 3 <= result['changedRendersDuringScroll'] <= 7 and result['scrolledPixels'] > 1000
     assert result['chromeSettlesWhenIdle'] and result['transitionImageReleased']
-    assert result['newTabReceivesOwnImage']
+    assert result['newTabReceivesOwnImage'] and result['solidDisablesCaptures']

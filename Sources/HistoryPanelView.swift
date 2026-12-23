@@ -1,15 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct HistoryPanelPresentation: ViewModifier {
- @Bindable var model: BrowserModel
- let enabled: Bool
- @ViewBuilder func body(content: Content) -> some View {
-  if enabled { content.popover(isPresented: $model.historyPopoverOpen, arrowEdge: .leading) { HistoryPanelView(model: model) } }
-  else { content }
- }
-}
-
 @MainActor struct HistoryPanelView: View {
  @Bindable var model: BrowserModel
  @State private var query = ""
@@ -20,7 +11,6 @@ struct HistoryPanelPresentation: ViewModifier {
  @State private var deleting: Set<String> = []
  @State private var error = ""
  @State private var request = UUID()
- @FocusState private var focused: Bool
  private var taskKey: String { [model.profile, String(model.extensionsReady), String(section), String(period), query].joined(separator: "\0") }
  private var closedTabs: [SavedTab] {
   model.recentlyClosed.reversed().filter { query.isEmpty || ($0.title + " " + $0.url).localizedCaseInsensitiveContains(query) }
@@ -43,7 +33,7 @@ struct HistoryPanelPresentation: ViewModifier {
   catch { if request == job { self.error = error.localizedDescription } }
  }
  private func open(_ entry: BrowserHistoryEntry, newTab: Bool) {
-  model.historyPopoverOpen = false
+  model.dismissLibrary()
   if newTab { model.newTab(entry.url) } else { model.navigate(entry.url); model.select(model.selected) }
  }
  private func remove(_ entry: BrowserHistoryEntry) {
@@ -61,22 +51,28 @@ struct HistoryPanelPresentation: ViewModifier {
  private func allHistory() {
   var url = URLComponents(string: "taiga://history/")!
   if !query.isEmpty { url.queryItems = [.init(name: "q", value: query)] }
-  model.historyPopoverOpen = false; model.newTab(url.url!.absoluteString)
+  model.dismissLibrary(); model.newTab(url.url!.absoluteString)
  }
  var body: some View {
-  VStack(spacing: 0) {
-   HStack {
-    Text("История").font(.title3.weight(.semibold)); Spacer()
+  VStack(spacing: 11) {
+   HStack(spacing: 10) {
+    PanelHeading(title: "История", symbol: "clock.arrow.circlepath", color: .indigo, compact: true)
     if loading { ProgressView().controlSize(.small) }
-    Button { model.historyPopoverOpen = false } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain).help("Закрыть историю").accessibilityLabel("Закрыть историю")
-   }.padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 10)
-   Picker("Раздел истории", selection: $section) { Text("Посещения").tag(0); Text("Закрытые вкладки").tag(1) }
-    .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.bottom, 10)
-   TextField("Найти сайт или страницу", text: $query).textFieldStyle(.roundedBorder).focused($focused).padding(.horizontal, 16)
+    Spacer(minLength: 0)
+    LibraryCloseButton(model: model)
+   }
+   PanelSearchField(title: "Найти сайт или страницу", text: $query, focusOnOpen: true)
+    .accessibilityIdentifier("history.search")
+   HStack {
+    Picker("Раздел истории", selection: $section) { Text("Посещения").tag(0); Text("Закрытые вкладки").tag(1) }
+     .pickerStyle(.segmented).labelsHidden().fixedSize()
+    Spacer(minLength: 4)
+    if section == 0 {
+     Picker("Период", selection: $period) { Text("Все").tag(0); Text("Сегодня").tag(1); Text("7 дней").tag(2) }
+      .labelsHidden().fixedSize()
+    }
+   }
    if section == 0 {
-   Picker("Период", selection: $period) { Text("Все").tag(0); Text("Сегодня").tag(1); Text("7 дней").tag(2) }
-    .pickerStyle(.segmented).labelsHidden().padding(.horizontal, 16).padding(.vertical, 10)
-   Divider()
    List {
     ForEach(groups, id: \.self) { group in
      Section(group) {
@@ -86,24 +82,25 @@ struct HistoryPanelPresentation: ViewModifier {
          HStack(spacing: 10) {
           Image(systemName: "globe").font(.system(size: 17)).foregroundStyle(.secondary).frame(width: 22)
           VStack(alignment: .leading, spacing: 3) {
-           Text(entry.title.isEmpty ? entry.url : entry.title).font(.system(size: 12, weight: .medium)).lineLimit(2)
-           Text(URL(string: entry.url)?.host ?? entry.url).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+           Text(entry.title.isEmpty ? entry.url : entry.title).font(.system(size: 13, weight: .medium)).lineLimit(2)
+           Text(URL(string: entry.url)?.host ?? entry.url).font(.callout).foregroundStyle(.secondary).lineLimit(1)
           }
           Spacer(minLength: 4)
-          if let date = entry.date { Text(date, format: .dateTime.hour().minute()).font(.caption2).monospacedDigit().foregroundStyle(.secondary) }
+          if let date = entry.date { Text(date, format: .dateTime.hour().minute()).font(.callout).monospacedDigit().foregroundStyle(.secondary) }
          }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
         }.buttonStyle(.plain)
-        Menu {
-         Button("Открыть в новой вкладке") { open(entry, newTab: true) }
-         Button("Скопировать адрес") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(entry.url, forType: .string) }
+        SpringMenu { closeMenu in
+         Button("Открыть в новой вкладке") { closeMenu(); open(entry, newTab: true) }
+         Button("Скопировать адрес") { closeMenu(); NSPasteboard.general.clearContents(); NSPasteboard.general.setString(entry.url, forType: .string) }
          Divider()
-         Button(role: .destructive) { remove(entry) } label: { Label("Удалить из истории", systemImage: "trash") }.disabled(deleting.contains(entry.id) || entry.removals.isEmpty)
-        } label: { Image(systemName: "ellipsis").frame(width: 22, height: 24) }.menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Действия с записью истории")
+         Button(role: .destructive) { closeMenu(); remove(entry) } label: { Label("Удалить из истории", systemImage: "trash") }.disabled(deleting.contains(entry.id) || entry.removals.isEmpty)
+        } label: { Image(systemName: "ellipsis").frame(width: 22, height: 24) }.fixedSize().accessibilityLabel("Действия с записью истории")
        }.padding(.vertical, 4).disabled(loading || deleting.contains(entry.id))
       }
      }
     }
    }.listStyle(.inset).scrollContentBackground(.hidden)
+    .padding(.vertical, 6).panelSurface()
     .overlay {
      if entries.isEmpty && !loading {
       ContentUnavailableView(AppConfiguration.isPrivate ? "Режим инкогнито" : "Нет посещений", systemImage: "clock", description: Text(AppConfiguration.isPrivate ? "Посещения в этом окне не сохраняются." : query.isEmpty ? "Открытые страницы появятся здесь." : "Попробуй другое название или адрес."))
@@ -114,42 +111,41 @@ struct HistoryPanelPresentation: ViewModifier {
      let owner = model.profile
      HStack(spacing: 8) {
       Button {
-       if model.reopenClosedTab(id: tab.id, profile: owner) != nil { model.historyPopoverOpen = false }
+       if model.reopenClosedTab(id: tab.id, profile: owner) != nil { model.dismissLibrary() }
       } label: {
        HStack(spacing: 10) {
         Image(systemName: tab.pinned ? "pin.fill" : "arrow.uturn.backward").foregroundStyle(.secondary).frame(width: 22)
         VStack(alignment: .leading, spacing: 3) {
-         Text(tab.title.isEmpty ? tab.url : tab.title).font(.system(size: 12, weight: .medium)).lineLimit(2)
-         Text(URL(string: tab.url)?.host ?? tab.url).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+         Text(tab.title.isEmpty ? tab.url : tab.title).font(.system(size: 13, weight: .medium)).lineLimit(2)
+         Text(URL(string: tab.url)?.host ?? tab.url).font(.callout).foregroundStyle(.secondary).lineLimit(1)
         }
         Spacer(minLength: 4)
        }.frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect).padding(.vertical, 6)
       }.buttonStyle(.plain).help("Восстановить вкладку")
-      Menu {
+      SpringMenu { closeMenu in
        Button(role: .destructive) {
+        closeMenu()
         do { try model.removeClosedTab(id: tab.id, profile: owner); error = "" }
         catch { self.error = error.localizedDescription }
        } label: { Label("Убрать из списка", systemImage: "trash") }
       } label: { Image(systemName: "ellipsis").frame(width: 22, height: 24) }
-       .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Действия с закрытой вкладкой")
+       .fixedSize().accessibilityLabel("Действия с закрытой вкладкой")
      }
     }.listStyle(.inset).scrollContentBackground(.hidden)
+    .padding(.vertical, 6).panelSurface()
      .overlay { if closedTabs.isEmpty { ContentUnavailableView("Нет закрытых вкладок", systemImage: "arrow.uturn.backward", description: Text(query.isEmpty ? "Здесь появятся закрытые вкладки этого профиля." : "Попробуй другое название или адрес.")) } }
    }
    if !error.isEmpty { HStack { Text(error).font(.caption).foregroundStyle(.secondary); Spacer(); Button("Повторить") { Task { await load() } } }.padding(.horizontal, 16).padding(.bottom, 8) }
-   Divider()
    VStack(spacing: 8) {
-    if section == 0 && entries.count == 200 { Text("Показаны последние 200 совпадений").font(.caption2).foregroundStyle(.secondary) }
+    if section == 0 && entries.count == 200 { Text("Показаны последние 200 совпадений").font(.callout).foregroundStyle(.secondary) }
     HStack {
      Button("Полная история…") { allHistory() }
      Spacer()
-     Button("Очистить…") { model.historyPopoverOpen = false; model.newTab("taiga://settings/clearBrowserData") }.disabled(AppConfiguration.isPrivate)
+     Button("Очистить…") { model.dismissLibrary(); model.newTab("taiga://settings/clearBrowserData") }.disabled(AppConfiguration.isPrivate)
     }
-   }.padding(12)
-  }.frame(width: 420, height: 550).background(.regularMaterial)
+   }.buttonStyle(.glass)
+  }
    .task(id: taskKey) { await load() }
-   .onAppear { focused = true }
    .onChange(of: model.profile) { query = ""; section = 0; entries = []; error = "" }
-   .onExitCommand { model.historyPopoverOpen = false }
  }
 }

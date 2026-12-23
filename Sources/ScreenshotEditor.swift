@@ -4,20 +4,20 @@ import UniformTypeIdentifiers
 
 @MainActor final class ScreenshotEditor: NSObject, NSWindowDelegate {
  private(set) var window: NSWindow?
- func show(data: Data, title: String, appearance: NSAppearance?) throws {
+ func show(data: Data, title: String, parent: NSWindow?) throws {
   guard window?.attachedSheet == nil else { throw BrowserFailure(message: "Заверши сохранение предыдущего скриншота") }
   let image = try ScreenshotImage(data)
   let panel: NSWindow
   if let window { panel = window }
   else {
-   panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 600), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-   panel.identifier = .init("taiga.screenshot"); panel.title = "Скриншот страницы"
-   panel.minSize = NSSize(width: 540, height: 380); panel.isReleasedWhenClosed = false
-   panel.delegate = self; window = panel; panel.center()
+   panel = NSWindow.browserPanel(title: "Скриншот страницы", size: .init(width: 850, height: 600), on: parent?.screen)
+   panel.identifier = .init("taiga.screenshot")
+   panel.minSize = NSSize(width: 540, height: 380)
+   panel.delegate = self; window = panel
   }
-  panel.appearance = appearance
+  panel.appearance = parent?.appearance
   panel.contentView = NSHostingView(rootView: ScreenshotEditorView(source: image, title: title, window: panel))
-  panel.makeKeyAndOrderFront(nil)
+  panel.showBrowserPanel()
  }
  func windowWillClose(_ notification: Notification) { window = nil }
 }
@@ -59,7 +59,7 @@ import UniformTypeIdentifiers
   guard let window, window.attachedSheet == nil else { return }
   do {
    let data = try source.png(region)
-   let panel = NSSavePanel(); panel.title = "Сохранить скриншот"; panel.allowedContentTypes = [.png]; panel.canCreateDirectories = true
+   let panel = NSSavePanel(); panel.title = BrowserUI.string("Сохранить скриншот"); panel.allowedContentTypes = [.png]; panel.canCreateDirectories = true
    let name = String(title.components(separatedBy: .init(charactersIn: "/:\\")).joined(separator: "-").prefix(100))
    panel.nameFieldStringValue = (name.isEmpty ? "Скриншот" : name) + ".png"
    panel.beginSheetModal(for: window) { result in
@@ -72,12 +72,11 @@ import UniformTypeIdentifiers
  var body: some View {
   VStack(spacing: 0) {
    HStack(spacing: 12) {
-    Text("Выдели область на изображении").font(.headline)
+    PanelHeading(title: "Выдели область на изображении", symbol: "crop", color: .blue, compact: true)
     Spacer()
     Text(pixelSize).font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
     Button("Сбросить") { selection = nil }.disabled(selection == nil)
-   }.padding(16).background(.bar)
-   Divider()
+   }.buttonStyle(.glass).padding(.bottom, 14)
    GeometryReader { proxy in
     let frame = fit(proxy.size)
     ZStack(alignment: .topLeading) {
@@ -92,14 +91,13 @@ import UniformTypeIdentifiers
     }.contentShape(Rectangle()).coordinateSpace(name: "screenshot")
      .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .named("screenshot")).onChanged { drag($0, frame: frame) })
      .accessibilityLabel("Предпросмотр скриншота. Выдели прямоугольную область перетаскиванием.")
-   }
-   Divider()
+   }.clipShape(.rect(cornerRadius: 16))
    HStack {
     Button("Закрыть") { window?.performClose(nil) }.keyboardShortcut(.cancelAction)
     Spacer()
     Button("Скопировать", systemImage: "doc.on.doc") { copy() }.keyboardShortcut("c")
-    Button("Сохранить PNG…", systemImage: "square.and.arrow.down") { save() }.keyboardShortcut("s").buttonStyle(.borderedProminent)
-   }.padding(16).background(.bar)
-  }.alert("Скриншот", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) { Button("OK") { error = "" } } message: { Text(error) }
+    Button("Сохранить PNG…", systemImage: "square.and.arrow.down") { save() }.keyboardShortcut("s").buttonStyle(.glassProminent)
+   }.buttonStyle(.glass).padding(.top, 14)
+  }.panelWindowContent().alert("Скриншот", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) { Button("OK") { error = "" } } message: { Text(error) }
  }
 }

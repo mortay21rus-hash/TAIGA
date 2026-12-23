@@ -88,7 +88,7 @@ struct ExtensionPackageControls: View {
     }
    }
   }
-  .sheet(isPresented: $choosing) { ExtensionPackageSheet(model: model) }
+  .springSheet(isPresented: $choosing) { ExtensionPackageSheet(model: model) }
   .task(id: checkRequest) { if let checkRequest { await check(checkRequest) } }
   .onChange(of: model.profile) { choosing = false; checkRequest = nil; updates = nil; error = "" }
  }
@@ -101,7 +101,7 @@ private struct ExtensionPackageSheet: View {
  @State private var dialogID = UUID()
  var body: some View {
   VStack(alignment: .leading, spacing: 14) {
-   Text("Расширение из Chrome Web Store").font(.headline)
+   PanelHeading(title: "Расширение из Chrome Web Store", symbol: "puzzlepiece.extension.fill", color: .orange, compact: true)
    Text("Профиль: \(model.profileTitle)").font(.callout)
    TextField("Ссылка на расширение или его идентификатор", text: $source).textFieldStyle(.roundedBorder)
    Text("После загрузки TAIGA покажет запрос разрешений. Если расширение уже установлено, его данные сохранятся при обновлении.").font(.callout)
@@ -113,7 +113,7 @@ private struct ExtensionPackageSheet: View {
      catch { self.error = error.localizedDescription }
     }.disabled(source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).keyboardShortcut(.defaultAction)
    }
-  }.padding(24).frame(width: 470)
+  }.padding(24).frame(width: 470).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

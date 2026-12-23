@@ -13,7 +13,7 @@ extension BrowserModel {
    do {
     let data = try await pageCaptureData(instance, kind: .visible)
     guard profile == owner, current?.instance == instance, current?.url == address, !closing else { return }
-    try coordinator?.screenshotEditor.show(data: data, title: tab.title, appearance: coordinator?.window.appearance)
+    try coordinator?.screenshotEditor.show(data: data, title: tab.title, parent: coordinator?.window)
    } catch { status = error.localizedDescription }
   }
  }
@@ -60,7 +60,7 @@ extension BrowserModel {
   let world = try await devtools(instance.id, "Page.createIsolatedWorld", ["frameId": id, "worldName": "TAIGA Reader"])
   guard valid(), let context = world["executionContextId"] as? Int else { throw CancellationError() }
   let reader = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
-  let config = String(decoding: try JSONSerialization.data(withJSONObject: ["theme": preferences.theme, "reader": reader, "updateOnly": updateOnly]), as: UTF8.self)
+  let config = String(decoding: try JSONSerialization.data(withJSONObject: ["theme": interfaceTheme, "reader": reader, "updateOnly": updateOnly]), as: UTF8.self)
   let prelude = updateOnly ? "" : try String(contentsOf: library, encoding: .utf8)
   let expression = "(() => {\n" + prelude + "\n return (" + (try String(contentsOf: view, encoding: .utf8)) + ")(\(config)); })()"
   let result = try await evaluate(expression, tab: instance.id, contextID: context, userGesture: true) as? [String: Any]
@@ -136,50 +136,54 @@ extension BrowserModel {
 }
 
 struct PageActionsMenu: View {
+ @Environment(\.browserSymbolColor) private var symbolColor
  @Bindable var model: BrowserModel
  @State private var showingQRCode = false
  @State private var showingSpeech = false
  @State private var showingReaderPreferences = false
  var body: some View {
-  Menu {
-   Button("Найти на странице…", systemImage: "magnifyingglass") { model.coordinator?.findAction() }
-   Button("История этой вкладки…", systemImage: "clock.arrow.circlepath") { model.showTabHistory() }
+  SpringMenu(width: 286) { closeMenu in
+   Button("Найти на странице…", systemImage: "magnifyingglass") { closeMenu(); model.coordinator?.findAction() }
+   Button("История этой вкладки…", systemImage: "clock.arrow.circlepath") { closeMenu(); model.showTabHistory() }
    ControlGroup {
-    Button("Уменьшить", systemImage: "minus.magnifyingglass") { model.action(8) }
-    Button("100%") { model.action(9) }
-    Button("Увеличить", systemImage: "plus.magnifyingglass") { model.action(7) }
+    Button("Уменьшить", systemImage: "minus.magnifyingglass") { closeMenu(); model.action(8) }
+    Button("100%") { closeMenu(); model.action(9) }
+    Button("Увеличить", systemImage: "plus.magnifyingglass") { closeMenu(); model.action(7) }
    }
    Divider()
-   Menu("Скриншот", systemImage: "camera") {
-    Button("Выделенная область…") { model.captureRegion() }
-    Button("Видимая область") { model.capturePage(.visible) }
-    Button("Вся страница") { model.capturePage(.fullPage) }
+   SpringMenu(width: 226) { closeSubmenu in
+    Button("Выделенная область…") { closeSubmenu(); closeMenu(); model.captureRegion() }
+    Button("Видимая область") { closeSubmenu(); closeMenu(); model.capturePage(.visible) }
+    Button("Вся страница") { closeSubmenu(); closeMenu(); model.capturePage(.fullPage) }
+   } label: {
+    HStack { Label("Скриншот", systemImage: "camera"); Spacer(); Image(systemName: "chevron.right").font(.caption) }
+     .padding(.horizontal, 10).frame(height: 26)
    }
-   Button(model.recognizingPageText ? "Распознаём текст…" : "Скопировать текст с экрана", systemImage: "text.viewfinder") { model.copyVisiblePageText() }.disabled(model.recognizingPageText)
-   Button("Сохранить страницу…", systemImage: "square.and.arrow.down") { model.capturePage(.archive) }
-   Button("Сохранить как PDF…", systemImage: "doc.richtext") { model.capturePage(.pdf) }
-   Button("Печать…", systemImage: "printer") { model.action(5) }
-   Button("Видео в отдельном окне", systemImage: "pip") { model.togglePictureInPicture() }
-   Button("Режим чтения", systemImage: "text.book.closed") { model.toggleReader() }
-   Button("Настроить режим чтения…", systemImage: "textformat.size") { showingReaderPreferences = true }
-   Button("Озвучить страницу…", systemImage: "speaker.wave.2") { showingSpeech = true }
+   Button(model.recognizingPageText ? "Распознаём текст…" : "Скопировать текст с экрана", systemImage: "text.viewfinder") { closeMenu(); model.copyVisiblePageText() }.disabled(model.recognizingPageText)
+   Button("Сохранить страницу…", systemImage: "square.and.arrow.down") { closeMenu(); model.capturePage(.archive) }
+   Button("Сохранить как PDF…", systemImage: "doc.richtext") { closeMenu(); model.capturePage(.pdf) }
+   Button("Печать…", systemImage: "printer") { closeMenu(); model.action(5) }
+   Button("Видео в отдельном окне", systemImage: "pip") { closeMenu(); model.togglePictureInPicture() }
+   Button("Режим чтения", systemImage: "text.book.closed") { closeMenu(); model.toggleReader() }
+   Button("Настроить режим чтения…", systemImage: "textformat.size") { closeMenu(); showingReaderPreferences = true }
+   Button("Озвучить страницу…", systemImage: "speaker.wave.2") { closeMenu(); showingSpeech = true }
    if let url = model.sharePageURL {
     Divider()
     ShareLink(item: url) { Label("Поделиться страницей…", systemImage: "square.and.arrow.up") }
-    Button("Скопировать ссылку", systemImage: "link") { model.copyPageLink(url) }
-    Button("Открыть в инкогнито", systemImage: "eye.slash") { model.coordinator?.openPrivateURL(url.absoluteString) }
-    Button("QR-код страницы", systemImage: "qrcode") { showingQRCode = true }
+    Button("Скопировать ссылку", systemImage: "link") { closeMenu(); model.copyPageLink(url) }
+    Button("Открыть в инкогнито", systemImage: "eye.slash") { closeMenu(); model.coordinator?.openPrivateURL(url.absoluteString) }
+    Button("QR-код страницы", systemImage: "qrcode") { closeMenu(); showingQRCode = true }
    }
    Divider()
-   Button("Исходный код страницы", systemImage: "doc.text") { model.showPageSource() }
-   Button("Инструменты разработчика", systemImage: "curlybraces") { model.action(4) }
-   Button("Диспетчер задач", systemImage: "chart.bar") { model.coordinator?.taskManager.show() }
-  } label: { Image(systemName: "ellipsis.circle").font(.system(size: 17)).frame(width: 30, height: 30) }
-   .menuStyle(.borderlessButton).fixedSize().help("Действия со страницей").accessibilityLabel("Действия со страницей")
+   Button("Исходный код страницы", systemImage: "doc.text") { closeMenu(); model.showPageSource() }
+   Button("Инструменты разработчика", systemImage: "curlybraces") { closeMenu(); model.action(4) }
+   Button("Диспетчер задач", systemImage: "chart.bar") { closeMenu(); model.coordinator?.taskManager.show() }
+  } label: { Image(systemName: "ellipsis.circle").foregroundStyle(symbolColor).font(.system(size: 17)).frame(width: 30, height: 30) }
+   .fixedSize().accessibilityIdentifier("toolbar.tools").motionTarget(.tools).help("Действия со страницей").accessibilityLabel("Действия со страницей")
    .disabled(!model.canUsePageTools)
-   .popover(isPresented: $showingQRCode) { if let url = model.sharePageURL { PageQRCodeView(model: model, url: url) } }
-   .popover(isPresented: $showingSpeech) { if let coordinator = model.coordinator { PageSpeechView(controller: coordinator.speechController) } }
-   .popover(isPresented: $showingReaderPreferences) { ReaderPreferencesPopover(model: model) }
+   .springPopover(isPresented: $showingQRCode) { if let url = model.sharePageURL { PageQRCodeView(model: model, url: url) } }
+   .springPopover(isPresented: $showingSpeech) { if let coordinator = model.coordinator { PageSpeechView(controller: coordinator.speechController) } }
+   .springPopover(isPresented: $showingReaderPreferences) { ReaderPreferencesPopover(model: model) }
    .onChange(of: model.current?.url) { showingQRCode = false; showingSpeech = false; showingReaderPreferences = false; model.tabHistoryPopoverOpen = false }
    .onChange(of: model.selected) { showingQRCode = false; showingSpeech = false; showingReaderPreferences = false }
    .onChange(of: model.profile) { showingQRCode = false; showingSpeech = false; showingReaderPreferences = false }

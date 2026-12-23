@@ -22,3 +22,16 @@ enum AppConfiguration {
   return .standard
  }
 }
+
+/// Chromium and AppKit both select their language once at process startup.
+enum BrowserUI {
+ static let languageKey = "TAIGA.interfaceLanguage"
+ static let english = AppConfiguration.defaults.string(forKey: languageKey) == "en"
+ static let locale = Locale(identifier: english ? "en" : "ru")
+ private static let englishBundle = Bundle.main.url(forResource: "en", withExtension: "lproj").flatMap(Bundle.init(url:))
+
+ static func string(_ source: String) -> String {
+  guard english, let bundle = englishBundle else { return source }
+  return bundle.localizedString(forKey: source, value: source, table: nil)
+ }
+}

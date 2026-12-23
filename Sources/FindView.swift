@@ -20,16 +20,18 @@ import Observation
   instance = target.instance; pageURL = target.url
   if panel == nil {
    let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 46), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
-   window.title = "Найти на странице"; window.isReleasedWhenClosed = false
+   window.title = BrowserUI.string("Найти на странице"); window.isReleasedWhenClosed = false
    window.delegate = self; window.hidesOnDeactivate = false
    window.contentView = NSHostingView(rootView: FindView(controller: self))
    panel = window
   }
   guard let panel else { return }
+  let opening = !panel.isVisible
   panel.appearance = parent.appearance
   panel.setFrameTopLeftPoint(NSPoint(x: parent.frame.maxX - panel.frame.width - 14, y: parent.frame.maxY - model.chromeHeight - 8))
   parent.addChildWindow(panel, ordered: .above)
   panel.makeKeyAndOrderFront(nil)
+  if opening { BrowserMotion.present(panel, from: MotionTarget.tools.view) }
  }
  func search(next: Bool = false, forward: Bool = true) {
   guard let model, let instance, model.commandTarget?.instance == instance else { close(); return }
@@ -46,7 +48,12 @@ import Observation
  }
  func close() {
   if let instance { TAEngineFind(instance.id, "", true, false) }
-  instance = nil; if let panel { panel.parent?.removeChildWindow(panel); panel.orderOut(nil) }
+  instance = nil
+  if let panel, panel.isVisible {
+   BrowserMotion.dismiss(panel, to: MotionTarget.tools.view)
+   panel.parent?.removeChildWindow(panel)
+   panel.orderOut(nil)
+  }
  }
  func windowShouldClose(_ sender: NSWindow) -> Bool { close(); return false }
 }
@@ -56,13 +63,15 @@ private struct FindView: View {
  @FocusState private var focused: Bool
  var body: some View {
   HStack(spacing: 8) {
-   TextField("Найти на странице", text: $controller.query).textFieldStyle(.roundedBorder).focused($focused)
+   Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+   TextField("Найти на странице", text: $controller.query).textFieldStyle(.plain).focused($focused)
     .onChange(of: controller.query) { controller.search() }
     .onSubmit { controller.search(next: true) }
    Text(controller.resultLabel).font(.caption).foregroundStyle(.secondary).fixedSize()
    Button { controller.search(next: true, forward: false) } label: { Image(systemName: "chevron.up") }.help("Предыдущее совпадение")
    Button { controller.search(next: true) } label: { Image(systemName: "chevron.down") }.help("Следующее совпадение")
-  }.buttonStyle(.borderless).padding(10).frame(width: 440, height: 46)
-   .background(.regularMaterial).onAppear { focused = true }.onExitCommand { controller.close() }
+  }.buttonStyle(.borderless).padding(.horizontal, 12).frame(height: 34)
+   .panelSurface(radius: 17).padding(.horizontal, 6).frame(width: 440, height: 46)
+   .panelBackground().onAppear { focused = true }.onExitCommand { controller.close() }
  }
 }

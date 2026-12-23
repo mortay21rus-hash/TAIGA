@@ -58,21 +58,21 @@ extension BrowserModel {
  }
 
  var body: some View {
-  Group {
+  VStack(alignment: .leading, spacing: 12) {
    if let snapshot, snapshot.profile == model.profile {
     if snapshot.items.isEmpty {
      Text("Нет сохранённых правил.").foregroundStyle(.secondary)
     }
     if snapshot.items.contains(where: { $0.application == nil }) {
-     Text("При первом открытии перенесённой ссылки TAIGA попросит подтвердить приложение.")
-      .font(.caption).foregroundStyle(.secondary)
+     Text("Для правил без выбранного приложения TAIGA запросит подтверждение при открытии ссылки.")
+      .font(.callout).foregroundStyle(.primary.opacity(0.78))
     }
     ForEach(snapshot.items) { choice in
      HStack {
       VStack(alignment: .leading, spacing: 2) {
        Text(choice.origin)
-       Text(choice.scheme + " · " + (choice.application ?? "Перенесено из Яндекса"))
-        .font(.caption).foregroundStyle(.secondary)
+       Text(choice.scheme + " · " + (choice.application ?? "Требуется подтверждение"))
+        .font(.callout).foregroundStyle(.primary.opacity(0.78))
       }
       Spacer()
       Button("Сбросить") {
@@ -87,7 +87,7 @@ extension BrowserModel {
    }
    if !error.isEmpty {
     HStack {
-     Text(error).font(.caption).foregroundStyle(.secondary)
+     Text(error).font(.callout).foregroundStyle(.primary.opacity(0.78))
      Spacer()
      Button("Обновить список", action: refresh)
     }

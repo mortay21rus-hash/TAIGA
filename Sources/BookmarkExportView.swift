@@ -7,7 +7,7 @@ struct BookmarkExportButton: View {
  @State private var busy = false
  @State private var error = ""
  private func save(_ format: BookmarkExportFormat) {
-  guard !busy, let window = model.coordinator?.bookmarksWindow, window.attachedSheet == nil else { return }
+  guard !busy, let window = model.coordinator?.window, window.attachedSheet == nil else { return }
   let library = model.bookmarkLibrary, profile = model.profile, title = "Закладки TAIGA - \(model.profileTitle)"
   busy = true; error = ""
   Task {
@@ -17,7 +17,7 @@ struct BookmarkExportButton: View {
     guard model.profile == profile, model.bookmarkLibrary == library, !model.closing, !model.isTransitioning else {
      throw BrowserFailure(message: "Закладки изменились. Повтори экспорт для текущего профиля.")
     }
-    let panel = NSSavePanel(); panel.title = "Экспорт закладок"
+    let panel = NSSavePanel(); panel.title = BrowserUI.string("Экспорт закладок")
     panel.allowedContentTypes = [format == .html ? .html : .json]
     panel.nameFieldStringValue = title + (format == .html ? ".html" : ".json"); panel.canCreateDirectories = true
     let response: NSApplication.ModalResponse = await withCheckedContinuation { continuation in panel.beginSheetModal(for: window) { continuation.resume(returning: $0) } }
@@ -29,9 +29,9 @@ struct BookmarkExportButton: View {
  }
  var body: some View {
   HStack(spacing: 6) {
-   Menu {
-    Button("Для других браузеров (HTML)…") { save(.html) }
-    Button("Копия закладок TAIGA…") { save(.taiga) }
+   SpringMenu(width: 278) { closeMenu in
+    Button("Для других браузеров (HTML)…") { closeMenu(); save(.html) }
+    Button("Копия закладок TAIGA…") { closeMenu(); save(.taiga) }
    } label: { Label("Экспорт", systemImage: "square.and.arrow.up") }
     .disabled(busy || model.bookmarkStoreError != nil || model.isTransitioning)
    if busy { ProgressView().controlSize(.small) }

@@ -38,7 +38,7 @@ extension BrowserModel {
  func showTabHistory() {
   guard canUsePageTools, nativeSheet == nil, coordinator?.hasAttachedSheet != true else { return }
   coordinator?.window.makeKeyAndOrderFront(nil)
-  historyPopoverOpen = false; tabHistoryPopoverOpen = true
+  dismissLibrary(); tabHistoryPopoverOpen = true
  }
  func tabNavigationCommand(_ arguments: [String: Any]) async throws -> Any {
   guard arguments["operation"] == nil || arguments["operation"] is String,
@@ -105,7 +105,7 @@ extension BrowserModel {
    HStack(spacing: 10) {
     Image(systemName: current ? "circle.inset.filled" : "globe").foregroundStyle(current ? Color.accentColor : .secondary).frame(width: 20)
     VStack(alignment: .leading, spacing: 3) {
-     Text(item.url.isEmpty ? "Недоступная страница" : item.label).lineLimit(1)
+     Text(item.url.isEmpty ? BrowserUI.string("Недоступная страница") : item.label).lineLimit(1)
      if !item.url.isEmpty { Text(item.address).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
     }
     Spacer(minLength: 0)
@@ -114,16 +114,16 @@ extension BrowserModel {
  }
  var body: some View {
   VStack(alignment: .leading, spacing: 10) {
-   HStack { Text("История этой вкладки").font(.headline); Spacer(); if busy { ProgressView().controlSize(.small) } }.padding([.horizontal, .top], 16)
+   HStack { PanelHeading(title: "История этой вкладки", symbol: "clock.arrow.circlepath", color: .indigo, compact: true); Spacer(); if busy { ProgressView().controlSize(.small) } }.padding([.horizontal, .top], 16)
    if let snapshot {
     List {
      if snapshot.currentIndex > 0 { Section("Назад") { ForEach(Array((0..<snapshot.currentIndex).reversed()), id: \.self) { row($0, in: snapshot) } } }
      Section("Сейчас") { row(snapshot.currentIndex, in: snapshot) }
      if snapshot.currentIndex + 1 < snapshot.entries.count { Section("Вперёд") { ForEach(Array((snapshot.currentIndex + 1)..<snapshot.entries.count), id: \.self) { row($0, in: snapshot) } } }
-    }.listStyle(.inset)
+    }.listStyle(.inset).scrollContentBackground(.hidden).panelSurface(radius: 16).padding(.horizontal, 10)
    }
    if !error.isEmpty { Text(error).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 16); Button("Повторить") { Task { await load() } }.padding(.horizontal, 16) }
    Spacer(minLength: 0)
-  }.frame(width: 430, height: 390).padding(.bottom, 10).task(id: model.selected) { await load() }
+  }.frame(width: 430, height: 390).padding(.bottom, 10).panelBackground().task(id: model.selected) { await load() }
  }
 }

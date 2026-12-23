@@ -43,8 +43,13 @@ enum SessionStorageFailure: LocalizedError {
 }
 struct SessionImportStore: Sendable {
  let directory: URL
- static var yandexSessions: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Yandex/YandexBrowser/Default/Sessions") }
- static var yandexPreferences: URL { yandexSessions.deletingLastPathComponent().appendingPathComponent("Preferences") }
+
+ static func importSource(_ arguments: [String: Any], description: String) throws -> URL {
+  guard let path = arguments["path"] as? String, path.hasPrefix("/"), !path.contains("\0") else {
+   throw BrowserFailure(message: "Укажите абсолютный путь к \(description).")
+  }
+  return URL(fileURLWithPath: path)
+ }
 
  static func readImport(_ source: URL, kind: SessionImportKind = .open) throws -> SessionImportSnapshot {
   guard source.isFileURL else { throw SessionImportFailure.invalid }

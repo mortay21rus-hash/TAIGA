@@ -500,17 +500,30 @@ def added_settings_defaults(before, after):
              'showHomeButton': False, 'searchEngine': 'yandex'}
     if not isinstance(before, dict) or not isinstance(after, dict):
         return None
-    transitions = [(legacy, first), (legacy, dict(first, localSuggestions=True)),
-                   (legacy | first.keys(), {'localSuggestions': True})]
-    defaults = next((values for keys, values in transitions
-                     if set(before) == keys and set(after) == keys | values.keys()), None)
-    if defaults is None:
+    additions = [
+        first, {'localSuggestions': True}, {'tabWrapMode': 'expand', 'blurPanels': False},
+        {'clock': {'font': 'system', 'weight': 'thin', 'width': 100, 'transparency': 0, 'glass': 50}},
+        {'startPageFrost': 35, 'clockUsesPageFrost': True, 'wallpaperPreset': 'automatic', 'wallpaperSeason': 'automatic'},
+    ]
+    keys = legacy.copy()
+    for fields in additions:
+        if keys == before.keys():
+            break
+        keys.update(fields)
+    else:
         return None
-    if any(after[key] != value for key, value in before.items()):
-        return None
-    if any(type(after[key]) is not type(value) or after[key] != value for key, value in defaults.items()):
-        return None
-    return sorted(defaults)
+    defaults = {}
+    for fields in additions:
+        if fields.keys() <= keys:
+            continue
+        defaults.update(fields)
+        if keys | defaults.keys() == after.keys():
+            expected = before | defaults
+            # Comparing encoded values also distinguishes nested booleans from integers.
+            if json.dumps(expected, sort_keys=True) == json.dumps(after, sort_keys=True):
+                return sorted(defaults)
+            break
+    return None
 
 
 def verify(journal, allow_navigation=False):

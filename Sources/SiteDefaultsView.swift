@@ -3,7 +3,8 @@ import SwiftUI
 
 enum SiteDefaultValue: String, Decodable, CaseIterable, Sendable {
  case allow, block, ask, `default`
- var title: String {
+ var title: String { BrowserUI.string(sourceTitle) }
+ private var sourceTitle: String {
   switch self { case .allow: "Разрешить"; case .block: "Блокировать"; case .ask: "Спрашивать"; case .default: "По умолчанию" }
  }
 }
@@ -13,7 +14,8 @@ enum SiteDefaultKey: String, CaseIterable, Identifiable, Sendable {
  var id: Self { self }
  var permission: Bool { [.camera, .microphone, .notifications, .automaticDownloads].contains(self) }
  var choices: [SiteDefaultValue] { permission ? [.ask, .block, .default] : [.allow, .block, .default] }
- var title: String {
+ var title: String { BrowserUI.string(sourceTitle) }
+ private var sourceTitle: String {
   switch self {
   case .camera: "Камера"
   case .microphone: "Микрофон"

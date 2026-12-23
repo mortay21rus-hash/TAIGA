@@ -267,6 +267,12 @@ def validate_engine_manifest(manifest, framework, source):
         _matches(manifest, 'packageActivationPatchSHA256', source / 'Vendor/chromium-taiga-package-activation.patch')
     if features.get('noAutomaticAIManifestFetch'):
         _matches(manifest, 'startupPrivacyPatchSHA256', source / 'Vendor/chromium-taiga-startup-privacy.patch')
+    if features.get('sitePrivacy'):
+        _matches(manifest, 'sitePrivacyPatchSHA256', source / 'Vendor/chromium-taiga-site-privacy.patch')
+        if not features.get('googleServicePrivacy'):
+            raise ValueError('Site privacy requires the browser network policy')
+        if manifest.get('verified') is True and manifest.get('nativeAcceptance', {}).get('sitePrivacy') is not True:
+            raise ValueError('Verified site privacy requires native acceptance')
     if features.get('googleServicePrivacy'):
         _matches(manifest, 'googlePrivacyPatchSHA256', source / 'Vendor/chromium-taiga-google-privacy.patch')
         if manifest.get('verified') is True and manifest.get('nativeAcceptance', {}).get('googleServicePrivacy') is not True:

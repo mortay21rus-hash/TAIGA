@@ -6,22 +6,21 @@ struct StartTilePreview: Identifiable, Sendable {
  let revision: UUID
  let baseline: [StartTile]?
  let source: URL
- let snapshot: YandexTabloSnapshot
+ let snapshot: TabloSnapshot
 }
 
 struct StartTileStore: Sendable {
  let directory: URL
- static var yandexTablo: URL { SessionImportStore.yandexSessions.deletingLastPathComponent().appendingPathComponent("Tablo") }
  private static let storageLimit = 3 * 1024 * 1024
 
- static func readImport(_ source: URL) throws -> YandexTabloSnapshot {
+ static func readImport(_ source: URL) throws -> TabloSnapshot {
   guard source.isFileURL else { throw StartTileFailure.invalid }
   let file = source.standardizedFileURL.resolvingSymlinksInPath()
   let data: Data
-  do { data = try SessionImportStore.readFile(file, limit: YandexTabloImport.maximumBytes, cancellable: true) }
+  do { data = try SessionImportStore.readFile(file, limit: TabloImport.maximumBytes, cancellable: true) }
   catch SessionImportFailure.tooLarge { throw StartTileFailure.tooLarge }
   catch SessionImportFailure.invalid { throw StartTileFailure.invalid }
-  let snapshot = try YandexTabloImport.parse(data)
+  let snapshot = try TabloImport.parse(data)
   let favicons = (try? HistoryImport.readFavicons(file.deletingLastPathComponent().appendingPathComponent("Favicons"),
                                                  addresses: snapshot.tiles.map(\.url)) {
    MiniAppFavicon.png($0, maximumSourceDimension: 256)
@@ -140,11 +139,7 @@ extension BrowserModel {
   switch arguments["operation"] as? String ?? "list" {
   case "list": return ["profile": profile, "customized": startTiles != nil, "tiles": rows(displayedStartTiles)] as [String: Any]
   case "preview":
-   let source: URL
-   if let path = arguments["path"] {
-    guard let path = path as? String, path.hasPrefix("/") else { throw BrowserFailure(message: "Нужен абсолютный путь к файлу Табло.") }
-    source = URL(fileURLWithPath: path)
-   } else { source = StartTileStore.yandexTablo }
+   let source = try SessionImportStore.importSource(arguments, description: "файлу плиток Tablo")
    let request = UUID(); startTileImportRequest = request; pendingStartTileImport = nil
    let preview = try await previewStartTileImport(source)
    guard request == startTileImportRequest else { throw CancellationError() }

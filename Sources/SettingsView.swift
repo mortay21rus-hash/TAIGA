@@ -4,7 +4,8 @@ import SwiftUI
 enum SettingsPage: String, CaseIterable, Identifiable {
  case general, appearance, tabs, search, sites, privacy, downloads, translation, extensions, data, developer, agent, about
  var id: Self { self }
- var title: String {
+ var title: String { BrowserUI.string(originalTitle) }
+ private var originalTitle: String {
   switch self {
   case .general: "Основные"
   case .appearance: "Внешний вид"
@@ -15,7 +16,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   case .downloads: "Загрузки"
   case .translation: "Языки и перевод"
   case .extensions: "Расширения"
-  case .data: "Перенос данных"
+  case .data: "Данные браузера"
   case .developer: "Разработка"
   case .agent: "Нейросети"
   case .about: "О TAIGA"
@@ -38,18 +39,19 @@ enum SettingsPage: String, CaseIterable, Identifiable {
   case .about: "leaf"
   }
  }
- var keywords: String {
+ var keywords: String { BrowserUI.string(originalKeywords) }
+ private var originalKeywords: String {
   switch self {
-  case .general: "запуск домашняя восстановление браузер по умолчанию"
-  case .appearance: "тема светлая тёмная фон обои шрифты масштаб боковая панель"
-  case .tabs: "вкладки группы память экономия процессы cpu сон"
+  case .general: "запуск домашняя восстановление браузер по умолчанию язык интерфейса русский английский language english"
+  case .appearance: "тема светлая тёмная цвет цвета цветовая схема палитра фон обои шрифты масштаб боковая панель размытие размывать страницы часы время ширина шрифт прозрачность стекло начертание матовость сутки день ночь рассвет вечер фото сезон зима весна лето осень"
+  case .tabs: "вкладки группы ряды перенос сжатие ширина значки фавиконы память экономия процессы cpu сон"
   case .search: "поисковик яндекс google duckduckgo адресная строка"
   case .sites: "камера микрофон геолокация местоположение уведомления звук javascript изображения pdf разрешения внешние приложения"
-  case .privacy: "пароли icloud apple touch id autofill автозаполнение куки cookies очистка история данные инкогнито защита фишинг угрозы"
+  case .privacy: "пароли icloud apple touch id autofill автозаполнение куки cookies очистка история данные инкогнито защита фишинг угрозы трекеры слежка реклама отпечаток погода"
   case .downloads: "скачать сохранение папка файлы загрузки pdf"
   case .translation: "языки русский перевод озвучка видео орфография текст"
   case .extensions: "дополнения расширения магазин"
-  case .data: "импорт экспорт закладки история данные яндекс"
+  case .data: "импорт экспорт перенос закладки история данные загрузки плитки масштаб"
   case .developer: "разработка html css console network отладка инструменты"
   case .agent: "chatgpt codex нейросеть чат алиса гигачат grok claude qwen kimi"
   case .about: "версия сборка лицензии"
@@ -61,48 +63,118 @@ struct SettingsView: View {
  @Bindable var model: BrowserModel
  @State private var page: SettingsPage? = .general
  @State private var query = ""
+ @State private var choosingTheme = false
+ @State private var extensionImportNote = ""
  @State private var connectingPasswords = false
- @State private var message = ""
+ @State private var browserMessage = ""
+ @State private var passwordMessage = ""
  @State private var searchSelection = "yandex"
- private var shownPages: [SettingsPage] { SettingsPage.allCases.filter { query.isEmpty || ($0.title + " " + $0.keywords).localizedCaseInsensitiveContains(query) } }
- var body: some View {
-  NavigationSplitView {
-   List(selection: $page) {
-    ForEach(shownPages) { item in Label(item.title, systemImage: item.symbol).tag(item).padding(.vertical, 3) }
-   }
-   .listStyle(.sidebar)
-   .navigationTitle("TAIGA")
-   .searchable(text: $query, prompt: "Найти раздел")
-   .navigationSplitViewColumnWidth(min: 185, ideal: 205, max: 255)
-  } detail: {
-   if shownPages.isEmpty { ContentUnavailableView.search(text: query) }
-   else { Form { content }.formStyle(.grouped).navigationTitle((page ?? .general).title) }
+ private var shownPages: [SettingsPage] {
+  let words = query.split(whereSeparator: { $0.isWhitespace })
+  return SettingsPage.allCases.filter { item in
+   let index = item.title + " " + item.keywords
+   return words.allSatisfy { index.localizedStandardContains(String($0)) }
   }
-  .frame(minWidth: 780, minHeight: 550)
-  .onChange(of: model.preferences) { model.preferencesChanged(); model.coordinator?.refreshWallpaper() }
+ }
+
+ var body: some View {
+  SettingsChrome(pages: shownPages,
+                 page: $page, query: $query, theme: $model.preferences.theme,
+                 showColors: { choosingTheme = true }) { content }
+  .springSheet(isPresented: $choosingTheme, from: .colors) {
+   BrowserThemePicker(model: model) { model.preferences.theme = $0 }
+  }
+  .onChange(of: model.preferences) { previous, current in
+   var otherSettings = previous
+   otherSettings.clock = current.clock
+   otherSettings.startPageFrost = current.startPageFrost
+   otherSettings.clockUsesPageFrost = current.clockUsesPageFrost
+   guard otherSettings != current else { return }
+   model.preferencesChanged()
+   if previous.wallpaper != current.wallpaper || previous.wallpaperPreset != current.wallpaperPreset || previous.wallpaperSeason != current.wallpaperSeason || previous.shade != current.shade { model.coordinator?.refreshWallpaper() }
+  }
   .onChange(of: query) { if !shownPages.contains(where: { $0 == page }) { page = shownPages.first } }
   .onAppear { searchSelection = model.currentSearchEngine(); page = SettingsPage(rawValue: model.settingsSection) ?? .general }
   .onChange(of: page) { if let page { model.settingsSection = page.rawValue } }
+  .onChange(of: model.profile) { passwordMessage = ""; extensionImportNote = "" }
   .onChange(of: model.settingsRoute) { query = ""; page = SettingsPage(rawValue: model.settingsSection) ?? .general }
   .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in searchSelection = model.currentSearchEngine() }
   .onReceive(NotificationCenter.default.publisher(for: .taigaSearchEnginesChanged)) { _ in searchSelection = model.currentSearchEngine() }
  }
+ @AppStorage("TAIGA.fetchStartWeather", store: AppConfiguration.defaults) private var fetchWeather = false
+ @AppStorage(BrowserUI.languageKey, store: AppConfiguration.defaults) private var language = "ru"
+ private var interfaceLanguage: some View {
+  Section("Интерфейс") {
+   LabeledContent {
+    HStack(spacing: 4) {
+     ForEach(["ru", "en"], id: \.self) { code in
+      Button {
+       language = code
+      } label: {
+       Text(verbatim: code == "en" ? "English" : "Русский")
+        .fontWeight(.medium).padding(.horizontal, 12).frame(height: 27)
+        .foregroundStyle(language == code ? Color.white : Color.primary)
+        .background(language == code ? Color.accentColor : Color.clear, in: .capsule)
+        .contentShape(.capsule)
+      }.buttonStyle(.plain).accessibilityIdentifier("settings.language." + code)
+       .accessibilityAddTraits(language == code ? .isSelected : [])
+     }
+    }.padding(3).background(.primary.opacity(0.06), in: .capsule)
+   } label: { Label("Язык браузера", systemImage: "globe") }
+   if (language == "en") != BrowserUI.english {
+    Text(verbatim: language == "en" ? "English will apply the next time you open TAIGA." : "Русский язык включится при следующем запуске TAIGA.")
+     .font(.callout).foregroundStyle(.secondary)
+   }
+  }
+ }
  @ViewBuilder private var content: some View {
   switch page ?? .general {
   case .general:
+   interfaceLanguage
    Section("Запуск") {
-    Toggle("Восстанавливать вкладки последнего сеанса", isOn: $model.preferences.restoreSession)
-    TextField("Домашняя страница", text: $model.preferences.homePage, prompt: Text("https://example.com"))
-    Toggle("Показывать кнопку домашней страницы", isOn: $model.preferences.showHomeButton)
+    Toggle(isOn: $model.preferences.restoreSession) {
+     Label("Восстанавливать вкладки последнего сеанса", systemImage: "arrow.counterclockwise")
+    }
+    LabeledContent {
+     TextField("Домашняя страница", text: $model.preferences.homePage, prompt: Text("https://example.com"))
+      .labelsHidden().frame(maxWidth: 310)
+    } label: { Label("Домашняя страница", systemImage: "house") }
+    Toggle(isOn: $model.preferences.showHomeButton) {
+     Label("Показывать кнопку домашней страницы", systemImage: "rectangle.topthird.inset.filled")
+    }
    }
-   Section("Браузер по умолчанию") {
-    Button("Сделать TAIGA браузером по умолчанию…") { setDefaultBrowser() }
-    Text("Ссылки из других приложений будут открываться в TAIGA.").font(.caption).foregroundStyle(.secondary)
-    if !message.isEmpty { Text(message).font(.callout) }
+   Section {
+    HStack(spacing: 14) {
+     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56).accessibilityHidden(true)
+     VStack(alignment: .leading, spacing: 5) {
+      Text("Браузер по умолчанию").font(.system(size: 17, weight: .semibold))
+      Text("Открывать ссылки из других приложений в TAIGA.").font(.callout).fixedSize(horizontal: false, vertical: true)
+     }
+     Spacer(minLength: 0)
+     Button("Выбрать TAIGA…") { setDefaultBrowser() }
+      .buttonStyle(.glass).controlSize(.large).fixedSize()
+      .accessibilityLabel("Сделать TAIGA браузером по умолчанию")
+    }
+    if !browserMessage.isEmpty { Text(browserMessage).font(.callout) }
    }
   case .appearance:
    Section("Оформление") {
-    Picker("Тема", selection: $model.preferences.theme) { Text("Как в системе").tag("system"); Text("Светлая").tag("light"); Text("Тёмная").tag("dark") }
+    Button { choosingTheme = true } label: {
+     HStack(spacing: 12) {
+      ThemeSample(theme: model.preferences.theme, size: 44)
+      VStack(alignment: .leading, spacing: 3) {
+       Text("Цветовая схема").fontWeight(.medium)
+       Text(model.preferences.theme.title).font(.callout).foregroundStyle(.secondary)
+      }
+      Spacer(minLength: 4)
+      Image(systemName: "chevron.right").font(.callout.bold()).foregroundStyle(.secondary)
+     }.contentShape(.rect)
+    }.buttonStyle(.plain).motionTarget(.colors).accessibilityIdentifier("settings.theme.choose")
+    VStack(alignment: .leading, spacing: 4) {
+     Toggle("Размывать фон панелей", isOn: $model.preferences.blurPanels)
+     Text("Верхняя и боковая панели подстраиваются под цвета страницы. Без размытия их цвет зависит от темы.")
+      .font(.callout).foregroundStyle(.primary.opacity(0.78)).fixedSize(horizontal: false, vertical: true)
+    }
     Toggle("Показывать панель закладок", isOn: $model.preferences.showBookmarks)
     Toggle("Вкладки слева", isOn: $model.preferences.sidebar)
     Toggle("Панель мини-приложений", isOn: Binding(get: { model.miniApps.showRail }, set: { value in
@@ -111,8 +183,13 @@ struct SettingsView: View {
     }))
    }
    Section("Новая вкладка") {
-    HStack { Text("Фоновое изображение"); Spacer(); Button("Выбрать фото…") { model.chooseWallpaper() }; Button("Фон TAIGA") { model.preferences.wallpaper = "" } }
+    StartWallpaperPicker(model: model)
+    StartFrostControl(model: model)
     Slider(value: $model.preferences.shade, in: 0...0.55) { Text("Затемнение фона") }
+   }
+   Section("Часы на новой вкладке") {
+    ClockPreview(model: model)
+    ClockControls(model: model)
    }
    Section("Режим чтения") { ReaderPreferencesControls(model: model) }
    Section("Содержимое страниц") {
@@ -129,7 +206,12 @@ struct SettingsView: View {
    }
   case .tabs:
    Section("Вкладки") {
-    Text("Вкладки занимают максимум два ряда. Остальные доступны прокруткой.")
+    Picker("После переноса на новый ряд", selection: $model.preferences.tabWrapMode) {
+     Text("Расширять вкладки").tag(TabWrapMode.expand)
+     Text("Только значки").tag(TabWrapMode.compact)
+    }
+    Text("В верхней панели вкладки сначала сужаются до значков. Когда места не хватает, выбранный режим применяется ко всем рядам. Одновременно видны два ряда, остальные доступны при прокрутке.")
+     .font(.callout).foregroundStyle(.primary.opacity(0.78)).fixedSize(horizontal: false, vertical: true)
     Toggle("Восстанавливать последнюю сессию при запуске", isOn: $model.preferences.restoreSession)
     Button("Открыть последнюю закрытую вкладку") { model.reopenClosedTab() }
    }
@@ -137,9 +219,9 @@ struct SettingsView: View {
     Picker("Экономить память после бездействия", selection: $model.preferences.sleepMinutes) { Text("Никогда").tag(0); Text("Через 5 минут").tag(5); Text("Через 15 минут").tag(15); Text("Через 30 минут").tag(30) }
     Button("Освободить память сейчас") { Task { _ = await model.trimMemory(trigger: .manual) } }
     Button("Диспетчер задач") { model.coordinator?.taskManager.show() }
-    Text("TAIGA выгружает неактивные вкладки и скрытые мини-приложения. Страницы с черновиками, воспроизведением, звонками или фоновыми уведомлениями остаются активными.").font(.caption).foregroundStyle(.secondary)
+    Text("TAIGA выгружает неактивные вкладки и скрытые мини-приложения. Страницы с черновиками, воспроизведением, звонками или фоновыми уведомлениями остаются активными.").font(.callout).foregroundStyle(.primary.opacity(0.78))
     if model.preferences.sleepMinutes > 0 {
-     Text("При нехватке памяти macOS неактивные вкладки могут засыпать раньше.").font(.caption).foregroundStyle(.secondary)
+     Text("При нехватке памяти macOS неактивные вкладки могут засыпать раньше.").font(.callout).foregroundStyle(.primary.opacity(0.78))
     }
    }
   case .search:
@@ -148,9 +230,9 @@ struct SettingsView: View {
      Text("Яндекс").tag("yandex"); Text("Google").tag("google"); Text("DuckDuckGo").tag("duckduckgo")
      if searchSelection == "custom" { Text("Другая поисковая система").tag("custom") }
     }
-    Text("Используется, когда ты вводишь поисковый запрос вместо адреса сайта.").font(.caption).foregroundStyle(.secondary)
+    Text("Используется, когда ты вводишь поисковый запрос вместо адреса сайта.").font(.callout).foregroundStyle(.primary.opacity(0.78))
     Toggle("Показывать локальные подсказки", isOn: $model.preferences.localSuggestions)
-    Text("Подсказки ищутся только в данных текущего профиля на этом Mac.").font(.caption).foregroundStyle(.secondary)
+    Text("Подсказки ищутся только в данных текущего профиля на этом Mac.").font(.callout).foregroundStyle(.primary.opacity(0.78))
     coreLink("Дополнительные параметры поиска", "searchEngines", "slider.horizontal.3")
    }
    if !AppConfiguration.isPrivate { AddressShortcutSettings(model: model) }
@@ -176,11 +258,35 @@ struct SettingsView: View {
     coreLink("Данные и разрешения всех сайтов", "content/all", "externaldrive")
    }
   case .privacy:
+   Section("Защита от слежки") {
+    let trackers = model.trackerProtection
+    Text("TAIGA блокирует сторонние cookie и известные счётчики, убирает рекламные метки из ссылок и меняет цифровой отпечаток для разных сайтов.")
+     .font(.callout).foregroundStyle(.secondary)
+    Toggle("Дополнительный список рекламы и трекеров", isOn: Binding(get: { trackers.enabled }, set: trackers.setEnabled))
+     .disabled(!trackers.canChange)
+    if trackers.enabled {
+     if trackers.count > 0 {
+      LabeledContent("Доменов в HaGeZi Multi LIGHT", value: trackers.count.formatted())
+     } else { Text("Пока действуют встроенные правила.").foregroundStyle(.secondary) }
+     if trackers.updateFailed { Text("Не удалось обновить список трекеров.").foregroundStyle(.secondary) }
+     if trackers.canRefresh {
+      Button(trackers.updating ? "Загрузка…" : "Обновить список трекеров") { trackers.refresh() }
+       .disabled(trackers.updating)
+     }
+    }
+    Text("Списки проверяются на Mac. Дополнительный российский корневой сертификат действует только для сайтов в зонах .ru и .рф.")
+     .font(.callout).foregroundStyle(.secondary)
+   }
+   Section("Погода на новой вкладке") {
+    Toggle("Загружать температуру автоматически", isOn: $fetchWeather).disabled(AppConfiguration.isPrivate)
+    Text("Яндекс Погода определяет регион по IP. В приватных окнах автоматическая загрузка выключена.")
+     .font(.callout).foregroundStyle(.secondary)
+   }
    Section("Защита от опасных сайтов") {
     let protection = model.threatProtection
     Toggle("Блокировать домены из списка угроз", isOn: Binding(get: { protection.enabled }, set: protection.setEnabled))
      .disabled(!protection.canChange)
-    Text("TAIGA скачивает список HaGeZi и сверяет адреса сайтов на Mac.").font(.caption).foregroundStyle(.secondary)
+    Text("TAIGA скачивает список HaGeZi и сверяет адреса сайтов на Mac.").font(.callout).foregroundStyle(.primary.opacity(0.78))
     if protection.enabled {
      if let date = protection.lastUpdated {
       LabeledContent("Доменов в списке", value: protection.count.formatted())
@@ -200,12 +306,12 @@ struct SettingsView: View {
     Button("Открыть приложение «Пароли»") { model.coordinator?.openApplePasswordsAction() }
     if model.profile == "personal" {
      Button("Подключить расширение «Пароли iCloud»") {
-      connectingPasswords = true; message = ""
-      Task { defer { connectingPasswords = false }; do { try await model.connectApplePasswords(); message = "Расширение подключено. Открой его для подтверждения Apple." } catch { message = error.localizedDescription } }
+      connectingPasswords = true; passwordMessage = ""
+      Task { defer { connectingPasswords = false }; do { try await model.connectApplePasswords(); passwordMessage = "Расширение подключено. Открой его для подтверждения Apple." } catch { passwordMessage = error.localizedDescription } }
      }.disabled(connectingPasswords || !model.extensionsReady)
-     Text("Расширение предлагает пароли для открытого сайта. После ⌘Q и нового запуска оно запрашивает код Apple. Чтобы сохранить сеанс расширения, закрой окно красной кнопкой или скрой TAIGA через ⌘H.").font(.caption).foregroundStyle(.secondary)
+     Text("Расширение предлагает пароли для открытого сайта. После ⌘Q и нового запуска оно запрашивает код Apple. Чтобы сохранить сеанс расширения, закрой окно красной кнопкой или скрой TAIGA через ⌘H.").font(.callout).foregroundStyle(.primary.opacity(0.78))
      if connectingPasswords { ProgressView().controlSize(.small) }
-     if !message.isEmpty { Text(message).font(.callout) }
+     if !passwordMessage.isEmpty { Text(passwordMessage).font(.callout) }
     }
    }
    Section("Данные сайтов") {
@@ -225,6 +331,7 @@ struct SettingsView: View {
     coreLink("Открытие PDF в браузере", "content/pdfDocuments", "doc.richtext")
    }
   case .translation:
+   interfaceLanguage
    Section("Языки сайтов") { PagePreferencesView(model: model, languages: true) }
    Section("Перевод сайтов") {
     Toggle("Автоматически переводить страницы на русский", isOn: $model.preferences.autoTranslate)
@@ -242,24 +349,33 @@ struct SettingsView: View {
     }
    }
    Section("Перевод видео") {
-    Button("Настройки перевода текущего видео…") { model.settingsWindow?.orderOut(nil); model.showVideoTranslation() }
-    Text("Перевод запускается вручную на странице видео. Для живых голосов используется аккаунт Яндекса.").font(.caption).foregroundStyle(.secondary)
+    Button("Настройки перевода текущего видео…") { model.settingsWindow?.hideBrowserPanel(); model.showVideoTranslation() }
+    Text("Перевод запускается вручную на странице видео. Для живых голосов используется аккаунт Яндекса.").font(.callout).foregroundStyle(.primary.opacity(0.78))
    }
    if let editor = model.coordinator?.textEditor { TextToolsSettingsView(controller: editor) }
   case .extensions:
-   Section("Расширения") {
+   Section("Установка и обновления") {
     ExtensionPackageControls(model: model)
     Button("Управление расширениями") { openInternal(BrowserAddress.extensionManager) }
-    Button("Перенести включённые из Яндекса") { Task { await model.importExtensions() } }
+    Button("Импортировать расширения из профиля…") {
+     model.chooseImportSource("Выберите папку профиля с файлом Secure Preferences. TAIGA добавит включённые расширения Manifest V3 при следующем запуске.", folder: true) { source in
+      extensionImportNote = "Импорт расширений…"
+      Task {
+       await model.importExtensions(from: source)
+       extensionImportNote = model.status
+      }
+     }
+    }.disabled(AppConfiguration.isPrivate || model.extensionsLoading || model.isTransitioning)
+    if !extensionImportNote.isEmpty { Text(extensionImportNote).font(.callout).foregroundStyle(.primary.opacity(0.78)) }
     Button("Установить распакованное расширение…") { model.chooseExtension() }
    }
   case .data:
-   Section("Перенос") {
+   Section("Импорт из файлов") {
     SessionImportButton(model: model)
     HistoryImportButton(model: model)
     StartTileImportButton(model: model)
     SiteZoomImportButton(model: model)
-    Button("Закладки и импорт") { model.coordinator?.showBookmarks() }
+    Button("Импорт и экспорт закладок…") { model.coordinator?.showBookmarks() }
    }
    Section("Текущие данные") {
     Button("История") { openInternal("taiga://history/") }
@@ -269,9 +385,9 @@ struct SettingsView: View {
    }
   case .developer:
    Section("Текущая страница") {
-    Button("Открыть инструменты разработчика") { model.settingsWindow?.orderOut(nil); model.commandAction(4) }
-    Button("Показать исходный HTML") { model.showPageSource(); model.settingsWindow?.orderOut(nil) }
-    Text("HTML и CSS, Console, Network, отладка JavaScript, хранилища и адаптивный режим доступны в окне инструментов.").font(.caption).foregroundStyle(.secondary)
+    Button("Открыть инструменты разработчика") { model.settingsWindow?.hideBrowserPanel(); model.commandAction(4) }
+    Button("Показать исходный HTML") { model.showPageSource(); model.settingsWindow?.hideBrowserPanel() }
+    Text("HTML и CSS, Console, Network, отладка JavaScript, хранилища и адаптивный режим доступны в окне инструментов.").font(.callout).foregroundStyle(.primary.opacity(0.78))
    }
    Section("Инструменты") {
     Button("Проверка расширений") { openInternal(BrowserAddress.extensionManager) }
@@ -281,7 +397,7 @@ struct SettingsView: View {
    Section("Боковая панель") {
     AssistantPicker(model: model)
     Button("Открыть панель \(model.miniApps.assistant.title)") {
-     model.settingsWindow?.orderOut(nil)
+     model.settingsWindow?.hideBrowserPanel()
      do { try model.openAssistant(onRight: true) } catch { model.status = error.localizedDescription }
     }
    }
@@ -294,8 +410,13 @@ struct SettingsView: View {
    }
   case .about:
    Section {
-    Label("TAIGA", systemImage: "leaf.fill").font(.largeTitle.weight(.semibold))
-    Text("Браузер для macOS · Apple Silicon").foregroundStyle(.secondary)
+    HStack(spacing: 16) {
+     Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 80, height: 80).accessibilityHidden(true)
+     VStack(alignment: .leading, spacing: 5) {
+      Text(AppConfiguration.isDedicatedAgent ? "TAIGA Agent" : "TAIGA").font(.largeTitle.bold())
+      Text("Браузер для macOS · Apple Silicon").font(.callout)
+     }
+    }
     LabeledContent("Версия", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0")
     LabeledContent("Сборка", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
     Button("Лицензии компонентов") { openInternal("taiga://credits/") }
@@ -304,18 +425,35 @@ struct SettingsView: View {
  }
  private func coreLink(_ title: String, _ path: String, _ symbol: String) -> some View {
   Button { openInternal("taiga://settings/" + path) } label: {
-   HStack { Label(title, systemImage: symbol); Spacer(); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+   HStack { Label(BrowserUI.string(title), systemImage: symbol); Spacer(); Image(systemName: "chevron.right").font(.callout).foregroundStyle(.primary.opacity(0.78)) }.contentShape(.rect)
   }.buttonStyle(.plain)
  }
- private func openInternal(_ address: String) { model.newTab(address); model.settingsWindow?.orderOut(nil) }
+ private func openInternal(_ address: String) { model.newTab(address); model.settingsWindow?.hideBrowserPanel() }
  private func setDefaultBrowser() {
   NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: "https") { error in
    Task { @MainActor in
-    if let error { message = error.localizedDescription; return }
+    if let error { browserMessage = error.localizedDescription; return }
     NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: "http") { error in
-     Task { @MainActor in message = error?.localizedDescription ?? "TAIGA выбрана браузером по умолчанию." }
+     Task { @MainActor in browserMessage = error?.localizedDescription ?? BrowserUI.string("TAIGA выбрана браузером по умолчанию.") }
     }
    }
+  }
+ }
+}
+
+extension BrowserModel {
+ func chooseImportSource(_ message: String, folder: Bool = false, action: @escaping (URL) -> Void) {
+  guard let window = settingsWindow, !AppConfiguration.isPrivate else { return }
+  let panel = NSOpenPanel()
+  panel.title = BrowserUI.string("Импорт данных")
+  panel.message = message
+  panel.canChooseDirectories = folder
+  panel.canChooseFiles = !folder
+  panel.allowsMultipleSelection = false
+  let owner = profile
+  panel.beginSheetModal(for: window) { response in
+   guard response == .OK, let source = panel.url, self.profile == owner, !self.isTransitioning, !self.closing else { return }
+   action(source)
   }
  }
 }

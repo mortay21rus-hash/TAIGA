@@ -82,6 +82,28 @@ class SettingsUpgradeCheckpointTests(unittest.TestCase):
         self.assertIsNone(update.added_settings_defaults({'theme': 'dark'}, {'theme': 'dark', **added}))
         self.assertEqual(update.added_settings_defaults(dict(old, **added), dict(old, **added, localSuggestions=True)), ['localSuggestions'])
         self.assertIsNone(update.added_settings_defaults(dict(old, **added), dict(old, **added, localSuggestions=False)))
+        previous = dict(old, **added, localSuggestions=False)
+        current = dict(previous, tabWrapMode='expand', blurPanels=False)
+        self.assertEqual(update.added_settings_defaults(previous, current), ['blurPanels', 'tabWrapMode'])
+        for change in [{'theme': 'light'}, {'localSuggestions': 0}, {'tabWrapMode': 'compact'}, {'blurPanels': True}, {'blurPanels': 0}, {'unexpected': 1}]:
+            self.assertIsNone(update.added_settings_defaults(previous, current | change))
+
+
+        customized = dict(current, tabWrapMode='compact', blurPanels=True)
+        clock = dict(font='system', weight='thin', width=100, transparency=0, glass=50)
+        updated = dict(customized, clock=clock)
+        self.assertEqual(update.added_settings_defaults(customized, updated), ['clock'])
+        self.assertEqual(update.added_settings_defaults(previous, dict(current, clock=clock)),
+                         ['blurPanels', 'clock', 'tabWrapMode'])
+        defaults = dict(startPageFrost=35, clockUsesPageFrost=True, wallpaperPreset='automatic', wallpaperSeason='automatic')
+        chosen = dict(updated, clock=dict(clock, font='rounded', weight='bold', glass=100))
+        self.assertEqual(update.added_settings_defaults(chosen, chosen | defaults), sorted(defaults))
+        for change in [dict(startPageFrost=0), dict(clockUsesPageFrost=1), dict(wallpaperSeason='summer'),
+                       dict(wallpaperPreset='night'), dict(clock=clock), dict(wallpaper='')]:
+            self.assertIsNone(update.added_settings_defaults(chosen, chosen | defaults | change))
+        for change in [{'clock': dict(clock, transparency=False)}, {'clock': dict(clock, width=145)},
+                       {'clock': {}}, {'blurPanels': False}, {'tabWrapMode': 'expand'}]:
+            self.assertIsNone(update.added_settings_defaults(customized, updated | change))
 
 
 class SavedShortcutCheckpointTests(unittest.TestCase):

@@ -12,7 +12,7 @@ import ImageIO
   try model.openMiniApp("telegram")
   let page = model.miniAppPages["telegram"]!
   check(TestEngine.creates.count == 1 && page.live, "first mini-app click lazily creates exactly one browser")
-  check(TestEngine.createURLs.last == "about:blank", "mobile mode is prepared before the first website navigation")
+  check(TestEngine.createURLs == [""] && TestEngine.navigations.isEmpty, "no placeholder navigation enters history before mobile mode is ready")
   var mobileCalls: [(String, [String: Any])] = []
   TestEngine.protocolCall = { id, request, method, json in
    mobileCalls.append((method, (try! JSONSerialization.jsonObject(with: Data(json.utf8))) as! [String: Any]))
@@ -103,6 +103,56 @@ import ImageIO
   TestEngine.protocolCall = nil
   try resized.resizeMiniApp("chatgpt", width: 280)
   check(resized.miniApps.chatWidth >= 332, "panel minimum leaves a 320px mobile viewport beside its native divider")
+
+  let rail = BrowserModel()
+  try rail.openMiniApp("max")
+  let mini = rail.miniAppPages["max"]!
+  let sidebar = rail.preferences.sidebar
+  let badge = MiniAppFavicon.png(try Data(contentsOf: logo.deletingLastPathComponent().appendingPathComponent("Alice.png")))!
+  func favicon(_ bytes: Data, url: String? = nil, generation: String? = nil) {
+   rail.receive(["event": "favicon", "tab": mini.id, "generation": generation ?? mini.generation,
+                 "pageURL": url ?? mini.url, "data": bytes.base64EncodedString()])
+  }
+  rail.toggleMiniAppRail()
+  let hidden = try MiniAppStore.load(rail.miniAppFile)
+  check(!hidden.showRail && !rail.miniAppRailVisible && rail.preferences.sidebar == sidebar && mini.live,
+        "toolbar hides only the mini-app rail and keeps its live service")
+  favicon(icon); favicon(icon)
+  favicon(badge, url: "https://other.test"); favicon(badge, generation: "stale")
+  check(!rail.miniAppRailVisible, "initial, repeated and stale favicons do not reveal the rail")
+  favicon(badge)
+  let timer = rail.railNoticeTimeout
+  check(rail.miniAppRailVisible && rail.railNoticeID == "max" && timer != nil && rail.visibleMiniAppID == nil,
+        "a new favicon reveals only the rail without reopening a hidden conversation")
+  let persisted = try MiniAppStore.load(rail.miniAppFile)
+  check(persisted == hidden, "a notification never changes profile preferences")
+  rail.showLibrary(.history, from: .rail)
+  check(rail.library?.anchor == .rail, "the transient rail keeps its own library anchors")
+  favicon(badge); favicon(icon)
+  check(rail.railNoticeTimeout == timer, "duplicates and returning to the baseline do not extend the timer")
+  favicon(badge)
+  check(timer?.isCancelled == true && rail.railNoticeTimeout != timer, "a fresh notification restarts the full interval")
+  rail.toggleMiniAppRail()
+  check(!rail.miniAppRailVisible && rail.railNoticeTimeout == nil && rail.library == nil, "manual dismissal cancels a preview immediately")
+  favicon(icon)
+  check(!rail.miniAppRailVisible, "clearing a badge does not reopen a dismissed rail")
+  rail.receive(["event": "navigation", "phase": "document", "tab": mini.id, "generation": mini.generation])
+  favicon(badge)
+  check(!rail.miniAppRailVisible, "a new document learns a fresh baseline")
+  favicon(icon)
+  rail.toggleMiniApp("max")
+  check(rail.miniApps.showRail && rail.visibleMiniAppID == "max" && rail.railNoticeTimeout == nil,
+        "opening the notifying app explicitly keeps it open")
+  favicon(badge); favicon(icon)
+  check(rail.railNoticeTimeout == nil, "an already visible rail never auto-hides")
+  rail.toggleMiniAppRail()
+  favicon(badge); favicon(icon)
+  let closingTimer = rail.railNoticeTimeout
+  rail.closeMiniApp("max"); rail.browserClosed(mini.instance)
+  check(closingTimer?.isCancelled == true && rail.miniAppBaseIcons.isEmpty && !rail.miniAppRailVisible,
+        "unloading discards the notice, pending timeout and old icon baseline")
+  rail.toggleMiniAppRail()
+  check(rail.miniApps.showRail && rail.preferences.sidebar == sidebar, "restoring the rail never changes tab position")
 
  }
 }

@@ -76,6 +76,33 @@ class EngineManifestTests(unittest.TestCase):
   second=vendor/'chromium-taiga-activation.patch';second.write_bytes(b'Chromium activation patch')
   manifest={'features':{'nativeTabActivation':True},'frameworkSHA256':hashlib.sha256(framework.read_bytes()).hexdigest(),'cefActivationPatchSHA256':hashlib.sha256(first.read_bytes()).hexdigest(),'activationPatchSHA256':hashlib.sha256(second.read_bytes()).hexdigest()}
   return framework,manifest
+ def test_site_privacy_binds_native_policy_and_verification(self):
+  with tempfile.TemporaryDirectory() as d:
+   root=pathlib.Path(d);binary,manifest=self.fixture(root)
+   for name,field in [('google','googlePrivacyPatchSHA256'),('site','sitePrivacyPatchSHA256')]:
+    patch=root/f'Vendor/chromium-taiga-{name}-privacy.patch'
+    patch.write_text(name)
+    manifest[field]=hashlib.sha256(patch.read_bytes()).hexdigest()
+   manifest['features']['sitePrivacy']=True
+   with self.assertRaisesRegex(ValueError,'network policy'):
+    manifest_module.validate_engine_manifest(manifest,binary,root)
+   manifest['features']['googleServicePrivacy']=True
+   manifest_module.validate_engine_manifest(manifest,binary,root)
+   binary.write_bytes(signed_framework(b'engine',b'owned signature'))
+   manifest['frameworkSHA256']=hashlib.sha256(binary.read_bytes()).hexdigest()
+   resources=binary.parent/'Resources';resources.mkdir();(resources/'resources.pak').write_bytes(b'owned resources')
+   manifest.update(verified=True,nativePlaybackVerified=True,nativeAcceptance={
+    'applicationBuild':490,'applicationCDHash':'a'*40,'codecCases':list(manifest_module.NATIVE_CODEC_CASES),
+    'extensionAfterRestart':True,'extensionManager':True,'googleServicePrivacy':True,
+    'payloadSHA256':manifest_module.framework_payload_sha256(binary),
+    'resourcePacksSHA256':manifest_module.framework_resource_packs_sha256(binary)})
+   with self.assertRaisesRegex(ValueError,'site privacy requires native acceptance'):
+    manifest_module.validate_engine_manifest(manifest,binary,root)
+   manifest['nativeAcceptance']['sitePrivacy']=True
+   manifest_module.validate_engine_manifest(manifest,binary,root)
+   patch.write_text('changed')
+   with self.assertRaisesRegex(ValueError,'chromium-taiga-site-privacy.patch'):
+    manifest_module.validate_engine_manifest(manifest,binary,root)
  def test_current_activation_framework_and_patch_binding_are_accepted(self):
   with tempfile.TemporaryDirectory() as d:
    root=pathlib.Path(d);binary,manifest=self.fixture(root)

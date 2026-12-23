@@ -1,0 +1,5 @@
+"NSCameraUsageDescription" = "Use the camera for video calls on websites.";
+"NSMicrophoneUsageDescription" = "Use the microphone for calls and recordings on websites.";
+"NSLocalNetworkUsageDescription" = "Access local pages, devices on your network and direct connections during web calls.";
+"NSBluetoothAlwaysUsageDescription" = "Sign in with passkeys on nearby devices and connect to Bluetooth devices at a site's request.";
+"NSLocationUsageDescription" = "Share your location with websites you allow.";

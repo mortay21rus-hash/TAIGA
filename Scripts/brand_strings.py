@@ -33,7 +33,7 @@ def localized_strings(data, ids=None):
     try:return {id:value.decode('utf-8' if encoding==1 else 'utf-16-le') for id,value in raw.items()}
     except UnicodeError as error:raise ValueError('Invalid locale text') from error
 
-def branding(data,header):
+def branding(data,header,language='ru'):
     names=re.findall(r'#define\s+(\w+)\s+(\d+)',header)
     legal={int(id) for name,id in names if re.search(r'LICENSE|COPYRIGHT|TERMS|CREDITS|AUTHOR|COMPANY_NAME',name)}
     word=re.compile(r'(?<![\w./:-])Chromium(?![\w.-])')
@@ -41,6 +41,10 @@ def branding(data,header):
     manager={
         'IDS_MANAGE_EXTENSIONS_SETTING_WINDOWS_TITLE':'Расширения · TAIGA',
         'IDS_EXTENSIONS_APPS_TITLE':'Приложения',
+        'IDS_SETTINGS_ON_STARTUP':'При запуске',
+        'IDS_SETTINGS_PEOPLE':'Профиль',
+        'IDS_DOWNLOAD_HISTORY_TITLE':'Загрузки',
+        'IDS_CLEAR_BROWSING_DATA_TITLE':'Очистить данные',
         'IDS_EXTENSIONS_SIDEBAR_DISCOVER_MORE':f'<a target="_blank" href="{catalog}">Каталог расширений</a>',
         'IDS_EXTENSIONS_NO_INSTALLED_ITEMS':f'Здесь появятся установленные расширения. <a target="_blank" href="{catalog}">Открыть каталог</a>',
         'IDS_EXTENSIONS_ZERO_STATE_CHIPS_IPH_DESCRIPTION':'Расширения добавляют новые возможности в TAIGA',
@@ -50,12 +54,22 @@ def branding(data,header):
         'IDS_EXTENSIONS_SHORTCUT_SCOPE_IN_CHROME':'В TAIGA',
         'IDS_EXTENSIONS_BLOCKLISTED_POTENTIALLY_UNWANTED':'Расширение отключено браузером TAIGA. Оно может быть небезопасным.',
     }
+    if language=='en':
+        manager={
+            'IDS_MANAGE_EXTENSIONS_SETTING_WINDOWS_TITLE':'Extensions · TAIGA',
+            'IDS_EXTENSIONS_APPS_TITLE':'Apps',
+            'IDS_SETTINGS_PEOPLE':'Profile',
+            'IDS_DOWNLOAD_HISTORY_TITLE':'Downloads',
+            'IDS_EXTENSIONS_SIDEBAR_DISCOVER_MORE':f'<a target="_blank" href="{catalog}">Extension catalog</a>',
+            'IDS_EXTENSIONS_NO_INSTALLED_ITEMS':f'Your installed extensions will appear here. <a target="_blank" href="{catalog}">Browse extensions</a>',
+            'IDS_EXTENSIONS_SHORTCUT_SCOPE_IN_CHROME':'In TAIGA',
+        }
     strings={str(id):word.sub('TAIGA',value) for id,value in localized_strings(data,{int(id) for _,id in names}).items() if id not in legal and word.search(value)}
     strings.update({id:manager[name] for name,id in names if name in manager})
     return strings
 
-def write_branding(cef,destination):
-    locale=cef/'Release/Chromium Embedded Framework.framework/Resources/ru.lproj/locale.pak'
-    strings=branding(locale.read_bytes(),(cef/'include/cef_pack_strings.h').read_text())
+def write_branding(cef,destination,language='ru'):
+    locale=cef/f'Release/Chromium Embedded Framework.framework/Resources/{language}.lproj/locale.pak'
+    strings=branding(locale.read_bytes(),(cef/'include/cef_pack_strings.h').read_text(),language)
     if not strings:raise ValueError('No product translations found in the selected SDK')
     destination.write_text(json.dumps(strings,ensure_ascii=False,separators=(',',':'))+'\n')

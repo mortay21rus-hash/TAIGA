@@ -131,13 +131,7 @@ extension BrowserModel {
   case "list", "set_default", "reset_site":
    return try await siteZoomSettingsCommand(arguments)
   case "preview":
-   let source: URL
-   if let path = arguments["path"] {
-    guard let path = path as? String, path.hasPrefix("/") else {
-     throw BrowserFailure(message: "Нужен абсолютный путь к файлу настроек Preferences.")
-    }
-    source = URL(fileURLWithPath: path)
-   } else { source = SessionImportStore.yandexPreferences }
+   let source = try SessionImportStore.importSource(arguments, description: "файлу Preferences")
    cancelSiteZoomImport()
    let request = siteZoomImportRequest
    let preview = try await previewSiteZoomImport(source)

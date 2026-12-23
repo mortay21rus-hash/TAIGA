@@ -20,8 +20,6 @@ struct AddressShortcut: Codable, Equatable, Sendable {
 }
 
 struct AddressShortcutStore: Sendable {
- static let yandexSource = FileManager.default.homeDirectoryForCurrentUser
-  .appendingPathComponent("Library/Application Support/Yandex/YandexBrowser/Default/Shortcuts")
  private static let maximumRows = 20_000
  private static let maximumBytes = 20 * 1024 * 1024
  let directory: URL

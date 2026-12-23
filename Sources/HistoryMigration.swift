@@ -99,11 +99,7 @@ extension BrowserModel {
    return historyImportControlStatus
   case "cancel_history": historyImportRequest = UUID(); pendingHistoryImport = nil; return ["cancelledPreview": true, "running": historyImportBusy]
   case "preview_history":
-   let source: URL
-   if let value = arguments["path"] {
-    guard let path = value as? String, path.hasPrefix("/") else { throw BrowserFailure(message: "Нужен абсолютный путь к файлу History") }
-    source = URL(fileURLWithPath: path)
-   } else { source = SessionImportStore.yandexSessions.deletingLastPathComponent().appendingPathComponent("History") }
+   let source = try SessionImportStore.importSource(arguments, description: "файлу History")
    let request = UUID(); historyImportRequest = request; pendingHistoryImport = nil
    let preview = try await previewHistoryImport(source)
    guard request == historyImportRequest else { throw CancellationError() }
@@ -204,11 +200,7 @@ extension BrowserModel {
  func downloadMigrationCommand(_ arguments: [String: Any]) async throws -> Any {
   switch arguments["operation"] as? String {
   case "preview_downloads":
-   let source: URL
-   if let value = arguments["path"] {
-    guard let path = value as? String, path.hasPrefix("/") else { throw BrowserFailure(message: "Нужен абсолютный путь к файлу History") }
-    source = URL(fileURLWithPath: path)
-   } else { source = SessionImportStore.yandexSessions.deletingLastPathComponent().appendingPathComponent("History") }
+   let source = try SessionImportStore.importSource(arguments, description: "файлу History")
    let request = UUID(); downloadImportRequest = request; pendingDownloadImport = nil
    let preview = try await previewDownloadImport(source)
    guard request == downloadImportRequest else { throw CancellationError() }

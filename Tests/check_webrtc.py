@@ -54,7 +54,7 @@ def native_command(app_path, launch_args=()):
 
 
 @contextmanager
-def native_test_profile(app_path, launch_args=(), prepare_profile=None, defaults_suite=None, *, foreground=False):
+def native_test_profile(app_path, launch_args=(), prepare_profile=None, defaults_suite=None, *, foreground=False, initial_frame=None):
     app = inspect_app(app_path)
     if app.bundle != 'app.taiga.browser.dev' or executable_owners(app):
         raise RuntimeError('Use a stopped signed TAIGA Development bundle')
@@ -68,12 +68,16 @@ def native_test_profile(app_path, launch_args=(), prepare_profile=None, defaults
         command = None
         def launch():
             nonlocal command
-            launch = ['open', '-n' if foreground else '-gn', '--env', f'TAIGA_DATA_DIR={profile}',
+            flags = '-gjn' if initial_frame else ('-n' if foreground else '-gn')
+            launch = ['open', flags, '--env', f'TAIGA_DATA_DIR={profile}',
                       '--env', f'TAIGA_DEFAULTS_SUITE={suite}', '-a', str(app.path)]
             if launch_args:
                 launch.extend(['--args', *launch_args])
             subprocess.run(launch, check=True)
             command = wait_for(lambda: running_owner(app, profile)).control.command
+            if initial_frame:
+                command('window', initial_frame)
+                command('window', {'focus': True})
             wait_for(lambda: command('extensions', {})['available'])
 
         def stop():

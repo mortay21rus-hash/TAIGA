@@ -1,18 +1,31 @@
 import SwiftUI
 
 struct StartClockView: View {
+ let model: BrowserModel
  let darkInk: Bool
  let openWeather: () -> Void
- @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
- @Environment(\.colorSchemeContrast) private var contrast
+ @AppStorage("TAIGA.fetchStartWeather", store: AppConfiguration.defaults) private var fetchWeather = false
+ @State private var editingClock = false
  @State private var weather: StartWeatherSnapshot?
- private let russian = Locale(identifier: "ru_RU")
  var body: some View {
   TimelineView(.everyMinute) { context in
    VStack(spacing: 8) {
-    clock(context.date)
+    Button { editingClock.toggle() } label: {
+     ClockDigits(date: context.date, appearance: model.preferences.clock, frost: model.preferences.clockFrost, darkInk: darkInk, size: 116)
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("start.clock")
+    .accessibilityHint("Настроить часы")
+    .help("Настроить часы")
+    .springPopover(isPresented: $editingClock, arrowEdge: .bottom) {
+     VStack(alignment: .leading, spacing: 14) {
+      PanelHeading(title: "Часы", symbol: "clock.fill", color: .indigo, compact: true)
+      ClockControls(model: model)
+      StartFrostControl(model: model, showHeading: true)
+     }.padding(18).frame(width: 350).panelBackground()
+    }
     HStack(spacing: 14) {
-     Text(context.date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).locale(russian))
+     Text(context.date, format: .dateTime.weekday(.abbreviated).day().month(.abbreviated).locale(BrowserUI.locale))
      Button(action: openWeather) {
       if let weather, weather.isFresh(at: .now) {
        HStack(spacing: 6) { Image(systemName: weather.symbol).accessibilityHidden(true); Text(weather.temperatureText).monospacedDigit() }
@@ -21,13 +34,18 @@ struct StartClockView: View {
      }.buttonStyle(.plain).help(weatherHelp(at: .now))
     }.font(.system(size: 17, weight: .medium)).foregroundStyle(.primary)
      .padding(.horizontal, 18).padding(.vertical, 10)
-     .glassEffect(.regular, in: .capsule)
+     .startGlass(model, in: .capsule)
    }
   }
-  .task {
+  .task(id: fetchWeather) {
+   guard fetchWeather, !AppConfiguration.isPrivate else { weather = nil; return }
    while !Task.isCancelled {
     var delay: Duration = .seconds(1800)
-    do { weather = try await StartWeatherClient.shared.current() }
+    do {
+     let value = try await StartWeatherClient.shared.current()
+     guard !Task.isCancelled else { return }
+     weather = value
+    }
     catch { if Task.isCancelled { return }; delay = .seconds(300) }
     do { try await Task.sleep(for: delay) } catch { return }
    }
@@ -37,18 +55,86 @@ struct StartClockView: View {
   guard let weather, weather.isFresh(at: date) else { return "Яндекс Погода · автоматическое определение региона. Нажми, чтобы открыть прогноз." }
   return "\(weather.region) · \(weather.condition)\nЯндекс Погода · регион определён автоматически"
  }
- private func clock(_ date: Date) -> some View {
-  let time = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).locale(russian))
-  let glyphs = Text(time).font(.system(size: 116, weight: .thin)).monospacedDigit().tracking(-3).lineLimit(1).minimumScaleFactor(0.65)
-  return glyphs.hidden().overlay {
-   if reduceTransparency || contrast == .increased { glyphs.foregroundStyle(darkInk ? Color.black : Color.white) }
-   else {
-    Rectangle().fill(.clear)
-     .glassEffect(.regular.tint(.white.opacity(0.08)), in: .rect(cornerRadius: 8))
-     .mask(glyphs)
-     .overlay { glyphs.foregroundStyle(LinearGradient(colors: darkInk ? [.black.opacity(0.88), .black.opacity(0.56), .black.opacity(0.82)] : [.white.opacity(0.9), .white.opacity(0.22), .white.opacity(0.7)], startPoint: .topLeading, endPoint: .bottomTrailing)) }
+}
+
+struct ClockPreview: View {
+ let model: BrowserModel
+ var body: some View {
+  TimelineView(.everyMinute) { context in
+   ClockDigits(date: context.date, appearance: model.preferences.clock, frost: model.preferences.clockFrost, darkInk: model.startPageDarkInk, size: 66)
+    .frame(maxWidth: .infinity).frame(height: 110)
+    .background {
+     if let wallpaper = model.startPageWallpaper {
+      Image(decorative: wallpaper, scale: 1)
+       .resizable().scaledToFill().overlay(.black.opacity(model.preferences.shade))
+     }
+    }
+    .clipShape(.rect(cornerRadius: 12))
+  }.accessibilityHidden(true)
+ }
+}
+
+struct ClockControls: View {
+ let model: BrowserModel
+ @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+ @Environment(\.colorSchemeContrast) private var contrast
+ private var style: Binding<ClockAppearance> {
+  Binding(get: { model.preferences.clock }, set: {
+   model.preferences.clock = $0
+   model.scheduleSave()
+  })
+ }
+
+ var body: some View {
+  Picker("Шрифт", selection: style.font) {
+   Text("Системный").tag(ClockAppearance.Typeface.system)
+   Text("Скруглённый").tag(ClockAppearance.Typeface.rounded)
+   Text("С засечками").tag(ClockAppearance.Typeface.serif)
+   Text("Моноширинный").tag(ClockAppearance.Typeface.monospaced)
+  }
+  Picker("Начертание", selection: style.weight) {
+   Text("Тонкое").tag(ClockAppearance.Weight.thin)
+   Text("Обычное").tag(ClockAppearance.Weight.regular)
+   Text("Жирное").tag(ClockAppearance.Weight.bold)
+  }
+  percent("Ширина", style.width, ClockAppearance.widthRange)
+  if reduceTransparency || contrast == .increased {
+   Text("Настройки универсального доступа macOS оставляют цифры непрозрачными.")
+    .font(.caption).foregroundStyle(.secondary)
+  } else {
+   percent("Стекло цифр", style.glass, ClockAppearance.glassRange)
+   if model.preferences.clock.glass > 0 {
+    Toggle("Матовость как на всей вкладке", isOn: Binding(
+     get: { model.preferences.clockUsesPageFrost },
+     set: { follow in
+      if !follow { model.preferences.clock.transparency = 100 - model.preferences.startPageFrost }
+      model.preferences.clockUsesPageFrost = follow
+      model.scheduleSave()
+     }
+    )).help("Использовать общую матовость стекла для часов")
+    if !model.preferences.clockUsesPageFrost {
+     FrostSlider(title: "Матовость часов", value: Binding(
+      get: { 100 - style.transparency.wrappedValue },
+      set: { style.transparency.wrappedValue = 100 - $0 }
+     ))
+    }
    }
-  }.shadow(color: .black.opacity(darkInk ? 0.06 : 0.2), radius: 8, y: 3)
-   .accessibilityElement(children: .ignore).accessibilityLabel(time)
+  }
+  Button("Сбросить настройки часов") {
+   model.preferences.clockUsesPageFrost = true
+   style.wrappedValue = ClockAppearance()
+  }
+  .disabled(model.preferences.clock == ClockAppearance() && model.preferences.clockUsesPageFrost)
+ }
+
+ private func percent(_ title: String, _ value: Binding<Int>, _ range: ClosedRange<Int>) -> some View {
+  let number = Binding<Double>(get: { Double(value.wrappedValue) }, set: { value.wrappedValue = Int($0.rounded()) })
+  return HStack {
+   Text(BrowserUI.string(title)).frame(minWidth: 100, alignment: .leading)
+   Slider(value: number, in: Double(range.lowerBound)...Double(range.upperBound), step: 1)
+    .accessibilityLabel(BrowserUI.string(title)).accessibilityValue("\(value.wrappedValue)%")
+   Text("\(value.wrappedValue)%").monospacedDigit().frame(width: 48, alignment: .trailing)
+    .foregroundStyle(.secondary)
+  }
  }
 }

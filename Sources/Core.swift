@@ -44,11 +44,6 @@ struct NavigationTrail: Codable, Equatable, Sendable {
  }
  func matches(_ url: String) -> Bool { entries.indices.contains(selected) && entries[selected].url == url }
 }
-enum TabGeometry {
- static let minimumWidth = 154.0, gap = 6.0, height = 32.0
- static func columns(width: Double) -> Int { max(1, Int((max(width, 1) + gap) / (minimumWidth + gap))) }
- static func rows(width: Double, count: Int) -> Int { max(1, Int(ceil(Double(count) / Double(columns(width: width))))) }
-}
 enum BrowserAddress {
  static let extensionManager = "taiga://extensions/"
  static let internalHosts: Set<String> = ["history", "settings", "extensions", "downloads", "bookmarks", "flags", "version", "credits", "policy", "inspect"]
@@ -112,28 +107,4 @@ enum BrowserAddress {
 }
 enum SleepPolicy {
  static func canSleep(active: Bool, pinned: Bool, audible: Bool, loading: Bool, protected: Bool) -> Bool { !active && !pinned && !audible && !loading && !protected }
-}
-
-struct TabPlacement: Equatable { var x: Double; var y: Double; var width: Double }
-enum CompactChrome {
- static func placements(width: Double, itemWidths: [Double]) -> [TabPlacement] {
-  let available = max(64, width), leading = min(92.0, available - 40)
-  func pack(reserveEveryRow: Bool) -> [TabPlacement] {
-   var x = leading, y = 4.0
-   var result: [TabPlacement] = []
-   for item in itemWidths {
-    let w = min(item, available - (reserveEveryRow ? leading + 8 : 16))
-    if x + w > available - 8 { x = reserveEveryRow ? leading : 8; y += 32 }
-    result.append(.init(x: x, y: y, width: w)); x += w + 4
-   }
-   return result
-  }
-  let natural = pack(reserveEveryRow: false)
-  // A later row can scroll underneath the fixed native window controls.
-  return (natural.last?.y ?? 4) > 36 ? pack(reserveEveryRow: true) : natural
- }
- static func height(width: Double, itemWidths: [Double], bookmarks: Bool = false) -> Double {
-  let lastY = placements(width: width, itemWidths: itemWidths).last?.y ?? 4
-  return min(lastY, 36) + 32 + 44 + (bookmarks ? 24 : 0)
- }
 }

@@ -10,6 +10,7 @@ private enum BookmarkOrder: String, CaseIterable, Identifiable {
 struct BookmarksView: View {
  @Bindable var model: BrowserModel
  @State private var query = ""
+ @State private var foldersVisible = false
  @State private var order = BookmarkOrder.manual
  @State private var editing: Bookmark?
  @State private var adding = false
@@ -40,55 +41,82 @@ struct BookmarksView: View {
   undoError = nil
   if let index = model.bookmarks.firstIndex(where: { $0.id == item.id }), let removedItem = model.removeBookmark(item.id) { removed = (removedItem, index, model.profile) }
  }
+ private var folders: some View {
+    VStack(spacing: 0) {
+     HStack {
+      Text("Папки").font(.headline)
+      Spacer()
+      Button { folderDraft = .init(folder: nil, parentID: folderID) } label: {
+       Image(systemName: "folder.badge.plus").frame(width: 26, height: 24).contentShape(.rect)
+      }.buttonStyle(.plain).help("Новая папка").accessibilityLabel("Новая папка закладок")
+     }.padding(.horizontal, 15).frame(height: 50)
+     BookmarkFolderSidebar(model: model, selection: $scope, editing: $folderDraft)
+    }.padding(.bottom, 8).panelSurface()
+ }
  var body: some View {
-  VStack(spacing: 0) {
-   HStack(spacing: 12) {
-    TextField("Найти закладку", text: $query).textFieldStyle(.roundedBorder)
-    Picker("Сортировка", selection: $order) { ForEach(BookmarkOrder.allCases) { value in Text(value.label).tag(value) } }
-     .labelsHidden().frame(width: 130).help("Порядок отображения закладок")
-    Button { adding = true } label: { Label("Добавить", systemImage: "plus") }
-    Button { folderDraft = .init(folder: nil, parentID: folderID) } label: { Image(systemName: "folder.badge.plus") }.help("Новая папка").accessibilityLabel("Новая папка закладок")
-    BookmarkImportButton(model: model)
-    BookmarkExportButton(model: model)
-   }.padding(16)
-   HStack(spacing: 0) {
-    BookmarkFolderSidebar(model: model, selection: $scope, editing: $folderDraft).frame(width: 190)
-    Divider()
-    List {
-    ForEach(filtered) { item in
-     HStack(spacing: 12) {
-      favicon(item)
-      VStack(alignment: .leading, spacing: 3) {
-       Text(item.title).lineLimit(1)
-       Text(item.url).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-       if !model.bookmarkPath(item).isEmpty { Text(model.bookmarkPath(item).joined(separator: " / ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
-      }
-      Spacer(minLength: 4)
-      Button("Открыть") { model.newTab(item.url) }.buttonStyle(.borderless)
-      Button { editing = item } label: { Image(systemName: "pencil") }.buttonStyle(.borderless).accessibilityLabel("Изменить \(item.title)")
-      Button {
-       remove(item)
-      } label: { Image(systemName: "trash") }.buttonStyle(.borderless).accessibilityLabel("Удалить \(item.title)")
-     }.padding(.vertical, 5)
-      .accessibilityActions {
-       Button("Открыть") { model.newTab(item.url) }
-       Button("Изменить") { editing = item }
-       Button("Удалить") { remove(item) }
-      }
-      .contextMenu {
-       Button("Открыть") { model.newTab(item.url) }
-       Button("Открыть в инкогнито") { model.coordinator?.openPrivateURL(item.url) }
-       Button("Скопировать адрес") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.url, forType: .string) }
-       Button("Изменить…") { editing = item }
-       Button("Удалить") { remove(item) }
-      }
-    }
-    }.overlay { if filtered.isEmpty { ContentUnavailableView(query.isEmpty ? "Нет закладок" : "Ничего не найдено", systemImage: "bookmark", description: Text(query.isEmpty ? "Добавь закладку в эту папку или выбери другую." : "Попробуй другое название, папку или адрес.")) } }
+  let results = filtered
+  VStack(spacing: 11) {
+   HStack(spacing: 10) {
+    PanelHeading(title: "Закладки", symbol: "star.fill", color: .orange, compact: true)
+    Spacer(minLength: 0)
+    Button("Папки", systemImage: "folder") { foldersVisible.toggle() }
+     .labelStyle(.iconOnly).buttonStyle(.glass)
+     .springPopover(isPresented: $foldersVisible) {
+      folders.frame(width: 230, height: 330).padding(10).panelBackground()
+       .onChange(of: scope) { foldersVisible = false }
+       .onChange(of: folderDraft?.id) { foldersVisible = false }
+     }
+    Button("Добавить", systemImage: "plus") { adding = true }
+     .labelStyle(.iconOnly).buttonStyle(.glassProminent).help("Добавить закладку")
+     .motionTarget(.addBookmark).accessibilityIdentifier("bookmarks.add")
+    LibraryCloseButton(model: model)
    }
+   PanelSearchField(title: "Найти закладку", text: $query)
+    .accessibilityIdentifier("bookmarks.search")
+   VStack(spacing: 0) {
+    HStack(spacing: 10) {
+     Picker("Сортировка", selection: $order) { ForEach(BookmarkOrder.allCases) { value in Text(BrowserUI.string(value.label)).tag(value) } }
+      .labelsHidden().fixedSize().help("Порядок отображения закладок")
+     Spacer(minLength: 4)
+     BookmarkImportButton(model: model)
+     BookmarkExportButton(model: model).fixedSize()
+    }.padding(.horizontal, 16).frame(height: 50)
+    Divider().padding(.horizontal, 14)
+    List {
+     ForEach(results) { item in
+      HStack(spacing: 12) {
+       favicon(item).frame(width: 34, height: 34).background(.primary.opacity(0.06), in: .rect(cornerRadius: 10))
+       VStack(alignment: .leading, spacing: 3) {
+        Text(item.title.isEmpty ? item.url : item.title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+        Text(item.url).font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+        if !model.bookmarkPath(item).isEmpty { Text(model.bookmarkPath(item).joined(separator: " / ")).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
+       }
+       Spacer(minLength: 4)
+       Button("Открыть") { model.newTab(item.url) }.buttonStyle(.glass)
+       Button { editing = item } label: { Image(systemName: "pencil").frame(width: 21, height: 27).contentShape(.rect) }.buttonStyle(.plain).help("Изменить закладку").accessibilityLabel("Изменить \(item.title)")
+       Button {
+        remove(item)
+       } label: { Image(systemName: "trash").frame(width: 21, height: 27).contentShape(.rect) }.buttonStyle(.plain).help("Удалить закладку").accessibilityLabel("Удалить \(item.title)")
+      }.padding(.vertical, 7).contentShape(.rect).listRowBackground(Color.clear)
+       .accessibilityActions {
+        Button("Открыть") { model.newTab(item.url) }
+        Button("Изменить") { editing = item }
+        Button("Удалить") { remove(item) }
+       }
+       .contextMenu {
+        Button("Открыть") { model.newTab(item.url) }
+        Button("Открыть в инкогнито") { model.coordinator?.openPrivateURL(item.url) }
+        Button("Скопировать адрес") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(item.url, forType: .string) }
+        Button("Изменить…") { editing = item }
+        Button("Удалить") { remove(item) }
+       }
+     }
+     }.listStyle(.inset).scrollContentBackground(.hidden).overlay { if results.isEmpty { ContentUnavailableView(query.isEmpty ? "Нет закладок" : "Ничего не найдено", systemImage: "bookmark", description: Text(query.isEmpty ? "Добавь закладку в эту папку или выбери другую." : "Попробуй другое название, папку или адрес.")) } }
+   }.padding(.bottom, 8).panelSurface()
    if let error = model.bookmarkStoreError { Text("Закладки недоступны: \(error)").font(.caption).foregroundStyle(.red).padding(.horizontal, 12) }
    if let undoError { Text(undoError).font(.caption).foregroundStyle(.red).padding(.horizontal, 12) }
    HStack {
-    Text("\(model.profileTitle) · \(filtered.count) из \(model.bookmarks.count)").font(.caption).foregroundStyle(.secondary)
+    Text("\(model.profileTitle) · \(results.count) из \(model.bookmarks.count)").font(.caption).foregroundStyle(.secondary)
     Spacer()
     if let removed, removed.profile == model.profile {
      Text("Закладка удалена").font(.caption).foregroundStyle(.secondary)
@@ -97,12 +125,12 @@ struct BookmarksView: View {
       catch { undoError = error.localizedDescription }
      }.buttonStyle(.borderless).disabled(model.bookmarkStoreError != nil || model.isTransitioning)
     }
-   }.padding(12)
-  }.sheet(item: $editing) { item in BookmarkEditorView(model: model, item: item) }
-   .sheet(isPresented: $adding) { BookmarkEditorView(model: model, item: nil, initialFolderID: folderID) }
-   .sheet(item: $folderDraft) { BookmarkFolderEditor(model: model, draft: $0) }
+   }.padding(.horizontal, 8)
+  }
+   .springSheet(item: $editing) { item in BookmarkEditorView(model: model, item: item) }
+   .springSheet(isPresented: $adding, from: .addBookmark) { BookmarkEditorView(model: model, item: nil, initialFolderID: folderID) }
+   .springSheet(item: $folderDraft) { BookmarkFolderEditor(model: model, draft: $0) }
    .onChange(of: model.profile) { query = ""; scope = .all; order = .manual; removed = nil; undoError = nil; editing = nil; adding = false; folderDraft = nil }
-   .frame(minWidth: 720, minHeight: 400)
  }
 }
 private struct BookmarkEditorView: View {
@@ -122,7 +150,7 @@ private struct BookmarkEditorView: View {
  }
  var body: some View {
   VStack(alignment: .leading, spacing: 16) {
-   Text(item == nil ? "Новая закладка" : "Изменить закладку").font(.headline)
+   PanelHeading(title: item == nil ? "Новая закладка" : "Изменить закладку", symbol: "star.fill", color: .orange, compact: true)
    TextField("Название", text: $title).textFieldStyle(.roundedBorder)
    TextField("Адрес сайта", text: $url).textFieldStyle(.roundedBorder)
    Picker("Папка", selection: $folderID) {
@@ -142,7 +170,7 @@ private struct BookmarkEditorView: View {
      catch { self.error = error.localizedDescription }
     }.keyboardShortcut(.defaultAction)
    }
-  }.padding(24).frame(width: 420)
+  }.padding(24).frame(width: 420).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

@@ -68,14 +68,13 @@ extension BrowserModel {
   } catch { /* Keep the already decoded in-memory icon if its cache is unavailable. */ }
  }
  func loadMiniAppIcons() async {
-  guard miniApps.showRail else { return }
   let owner = profile, revision = miniAppIconRevision
   var missing: [MiniApp] = []
   for app in miniApps.apps where miniAppIcons[app.id] == nil {
    let file = miniAppIconFile(app.id)
    if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 65_536, let bytes = try? Data(contentsOf: file), let data = MiniAppFavicon.png(bytes), let image = NSImage(data: data) { miniAppIcons[app.id] = image }
    else if let bytes = tabs.first(where: { URL(string: $0.url)?.host == URL(string: app.url)?.host && $0.faviconData != nil })?.faviconData { saveMiniAppIcon(bytes, id: app.id) }
-   else { missing.append(app) }
+   else if miniApps.showRail { missing.append(app) }
   }
   await withTaskGroup(of: (MiniApp, Data?).self) { group in
    var index = 0

@@ -2,34 +2,27 @@ import AppKit
 import CoreImage
 import ImageIO
 
-@MainActor final class TabsTintView: NSView {
- override func viewDidChangeEffectiveAppearance() {
-  super.viewDidChangeEffectiveAppearance(); updateColor()
- }
- func updateColor() {
-  let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-  let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-  let color = (dark ? NSColor.black : NSColor.white).withAlphaComponent(opaque ? 1 : dark ? 0.62 : 0.52).cgColor
-  guard layer?.backgroundColor != color else { return }
-  CATransaction.begin(); CATransaction.setDisableActions(true)
-  layer?.backgroundColor = color; CATransaction.commit()
- }
-}
-
 private enum BackdropRenderer {
  static let context = CIContext(options: [.cacheIntermediates: false])
  static func image(_ data: Data) -> CGImage? {
   guard let source = CGImageSourceCreateWithData(data as CFData, nil),
         let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
          kCGImageSourceCreateThumbnailFromImageAlways: true,
-         kCGImageSourceThumbnailMaxPixelSize: 1024,
+         kCGImageSourceThumbnailMaxPixelSize: 512,
          kCGImageSourceShouldCacheImmediately: true
         ] as CFDictionary) else { return nil }
   let input = CIImage(cgImage: thumbnail)
   let area = input.extent
-  let blurred = input.clampedToExtent().applyingGaussianBlur(sigma: 18).cropped(to: area)
-  let saturated = blurred.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1.35])
-  let mirrored = saturated.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: area.minY + area.maxY))
+  // Keep the whole window in the same palette even on pages with a contrasting sidebar.
+  let average = input.applyingFilter("CIAreaAverage", parameters: [kCIInputExtentKey: CIVector(cgRect: area)])
+  // Materialize the single pixel. Core Image can otherwise return transparent
+  // black for the reduction when it also processes the mirrored output.
+  guard let mean = context.createCGImage(average, from: average.extent) else { return nil }
+  let blurred = input.clampedToExtent().applyingGaussianBlur(sigma: 22).cropped(to: area)
+  let unified = blurred.applyingFilter("CIDissolveTransition", parameters: [
+   kCIInputTargetImageKey: CIImage(cgImage: mean).clampedToExtent(), kCIInputTimeKey: 0.60
+  ]).cropped(to: area)
+  let mirrored = unified.transformed(by: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: area.minY + area.maxY))
   return context.createCGImage(mirrored, from: area)
  }
 }
@@ -40,7 +33,7 @@ private enum BackdropRenderer {
  let view = NSView()
  private let imageView = NSView()
  private let fallback = NSVisualEffectView()
- private let tint = TabsTintView()
+ private let tint = NSView()
  private let chromeMask = CAShapeLayer()
  private let imageLayer = CALayer()
  private let previousLayer = CALayer()
@@ -71,7 +64,8 @@ private enum BackdropRenderer {
 
  init(model: BrowserModel, window: NSWindow) {
   self.model = model; self.window = window
-  view.wantsLayer = true; view.layer?.mask = chromeMask
+  view.isHidden = true; view.wantsLayer = true; view.layer?.mask = chromeMask
+  chromeMask.fillRule = .evenOdd
   imageView.wantsLayer = true
   for child in [fallback, imageView, tint] as [NSView] { view.addSubview(child) }
   for layer in [previousLayer, imageLayer] {
@@ -81,7 +75,7 @@ private enum BackdropRenderer {
   fallback.state = .followsWindowActiveState
   tint.wantsLayer = true
   monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseUp, .keyUp, .magnify]) { [weak self] event in
-   guard let self, let window = self.window, let eventWindow = event.window,
+   guard let self, !self.view.isHidden, let window = self.window, let eventWindow = event.window,
          eventWindow === window || eventWindow.parent === window else { return event }
    if PageBackdropCoordinates.contains(event.locationInWindow, from: eventWindow, in: window, page: self.pageRect) { self.refresh() }
    return event
@@ -89,11 +83,22 @@ private enum BackdropRenderer {
  }
  deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
 
- func layout(page: NSRect, chrome: [NSRect]) {
+ func layout(page: NSRect, enabled: Bool) {
+  guard enabled else {
+   if !view.isHidden {
+    view.isHidden = true
+    source = nil
+    clear()
+   }
+   return
+  }
   guard let window, let bounds = window.contentView?.bounds else { return }
+  view.isHidden = false
   view.frame = bounds
+  // A single continuous layer surrounds the page, including both panel corners.
   let path = CGMutablePath()
-  for rect in chrome where !rect.isEmpty { path.addRect(rect.intersection(bounds)) }
+  path.addRect(bounds)
+  path.addRect(page)
   CATransaction.begin(); CATransaction.setDisableActions(true)
   chromeMask.frame = view.bounds; chromeMask.path = path
   for child in [fallback, imageView, tint] as [NSView] { child.frame = view.bounds }
@@ -101,8 +106,8 @@ private enum BackdropRenderer {
   CATransaction.commit()
   let resized = canvasSize != bounds.size || pageRect != page
   canvasSize = bounds.size; pageRect = page
-  imageView.layer?.backgroundColor = window.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 0.12, alpha: 1).cgColor : NSColor.windowBackgroundColor.cgColor
-  updateMaterial(); updateSource()
+  imageView.layer?.backgroundColor = window.backgroundColor.cgColor
+  updateSource()
   if resized { refresh() }
  }
  private func updateSource() {
@@ -124,6 +129,7 @@ private enum BackdropRenderer {
   pending?.cancel(); pending = nil; capture?.cancel(); dirty = false
  }
  func observe(_ event: [String: Any]) {
+  guard !view.isHidden else { return }
   updateSource()
   guard event["tab"] as? String == source?.instance.id,
         event["generation"] as? String == source?.instance.generation else { return }
@@ -137,7 +143,7 @@ private enum BackdropRenderer {
   }
  }
  func refresh() {
-  updateMaterial()
+  guard !view.isHidden else { return }
   guard source != nil, let model, !model.isTransitioning, !model.closing,
         let window, window.isVisible, !window.isMiniaturized, window.occlusionState.contains(.visible) else { return }
   dirty = true
@@ -151,7 +157,7 @@ private enum BackdropRenderer {
  }
  private func current(_ owner: Source, _ stamp: UUID) -> Bool {
   guard let model, let tab = model.current else { return false }
-  return !model.closing && !model.isTransitioning && source == owner && revision == stamp &&
+  return !view.isHidden && !model.closing && !model.isTransitioning && source == owner && revision == stamp &&
    model.profile == owner.profile && tab.instance == owner.instance && tab.url == owner.url && tab.live && !tab.isNewTab
  }
  private func startCapture() {
@@ -218,22 +224,27 @@ private enum BackdropRenderer {
   }
   CATransaction.commit()
  }
- private func updateMaterial() {
-  // A single contrast tint covers the common image; no panel samples desktop glass.
-  tint.updateColor()
+ func setTint(_ color: NSColor, opacity: Double) {
+  // A single tint covers both axes of the shared blur.
+  let fill = color.withAlphaComponent(opacity).cgColor
+  guard tint.layer?.backgroundColor != fill else { return }
+  CATransaction.begin(); CATransaction.setDisableActions(true)
+  tint.layer?.backgroundColor = fill
+  imageView.layer?.backgroundColor = color.cgColor
+  CATransaction.commit()
  }
  var diagnostics: [String: Any] {
-  ["source": source == nil ? "wallpaper" : "currentPage", "hasPageImage": imageLayer.contents != nil,
+  ["source": view.isHidden ? "solid" : source == nil ? "wallpaper" : "currentPage", "hasPageImage": imageLayer.contents != nil,
    "hasTransitionImage": previousLayer.contents != nil, "unchangedCaptures": unchangedCaptures,
    "captures": captures, "attempts": attempts, "surfaceCopies": surfaceCopies, "captureInFlight": capture != nil,
    "capturePending": pending != nil,
    "imageWidth": imageSize.width, "imageHeight": imageSize.height,
    "persistentImages": false, "continuousRecording": false,
-   "saturation": 1.35, "nativeMaterialOpacity": 0,
-   "tabsBackground": "gaussianBlur", "tabsNativeGlass": false, "controlsMaterialHeight": 0, "unifiedChrome": true,
-   "tabsTintAlpha": tint.layer?.backgroundColor?.alpha ?? 0,
+   "saturation": 1.0, "nativeMaterialOpacity": 0,
+   "tabsBackground": view.isHidden ? "solid" : "gaussianBlur", "tabsNativeGlass": false, "controlsMaterialHeight": 0, "unifiedChrome": true,
+   "tabsTintAlpha": view.isHidden ? 0 : tint.layer?.backgroundColor?.alpha ?? 0,
    "captureChangesViewport": false, "settleDelay": 0,
    "verticallyMirrored": true, "interpolation": "crossfade",
-   "maximumCaptureFPS": 1 / captureInterval, "transitionDuration": transitionDuration]
+   "maximumCaptureFPS": view.isHidden ? 0 : 1 / captureInterval, "transitionDuration": transitionDuration]
  }
 }

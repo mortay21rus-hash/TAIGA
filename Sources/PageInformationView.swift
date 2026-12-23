@@ -37,7 +37,7 @@ struct PageInformationView: View {
  var body: some View {
   ScrollView {
   VStack(alignment: .leading, spacing: 14) {
-   Text(URL(string: model.current?.url ?? "")?.host ?? "Страница").font(.headline).textSelection(.enabled)
+   PanelHeading(title: URL(string: model.current?.url ?? "")?.host ?? "Страница", symbol: "globe", color: .blue, compact: true).textSelection(.enabled)
    if let information {
     Label(information.title, systemImage: information.secure && information.mixedContent == 0 ? "lock.shield" : "info.circle").font(.callout)
     if let issuer = information.issuer { LabeledContent("Сертификат", value: issuer).font(.caption).textSelection(.enabled) }
@@ -57,7 +57,7 @@ struct PageInformationView: View {
    Button("Исходный код страницы") { dismiss(); model.showPageSource() }.disabled(!model.canUsePageTools)
    Button("Исследовать страницу") { dismiss(); model.action(4) }.disabled(!model.canUsePageTools)
   }.padding(20)
-  }.scrollBounceBehavior(.basedOnSize).frame(width: 370, height: information?.origin == nil ? 220 : 540)
+  }.scrollBounceBehavior(.basedOnSize).frame(width: 370, height: information?.origin == nil ? 240 : 550).panelBackground()
    .task(id: model.pageInformationIdentity) {
     information = nil
     guard let id = model.current?.id, let data = TAEngineCopyPageInformation(id) else { return }

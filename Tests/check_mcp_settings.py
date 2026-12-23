@@ -21,6 +21,22 @@ def check(c):
         assert changed=={**baseline,'shade':shade}
         assert c('settings',{})==changed
         assert bound({'operation':'update','shade':baseline['shade']})==baseline
+        for style in ('pastel', 'bright', 'solid', 'contrast'):
+            for hue in ('blue', 'turquoise', 'green', 'yellow', 'orange', 'coral', 'purple'):
+                theme = style + '-' + hue
+                assert bound(dict(operation='update', theme=theme)) == {**baseline, 'theme': theme}
+        assert bound(dict(operation='update', theme=baseline['theme'])) == baseline
+        rejected({'requiredBundle': bundle, 'theme': 'solid-pink', 'shade': shade}, 'Неверный тип')
+        updates = dict(wallpaperPreset='night', wallpaperSeason='spring', startPageFrost=100, clockUsesPageFrost=False)
+        assert bound({'operation': 'update', **updates}) == {**baseline, **updates}
+        assert bound({'operation': 'update', **{k: baseline[k] for k in updates}}) == baseline
+        rejected({'requiredBundle': bundle, 'wallpaperPreset': 'silk', 'startPageFrost': -1}, 'Матовость')
+        style = dict(baseline['clock'], font='rounded', weight='bold', width=140, glass=95)
+        assert bound({'operation': 'update', 'clock': style}) == {**baseline, 'clock': style}
+        partial = bound({'operation': 'update', 'clock': {'transparency': 45}})
+        assert partial == {**baseline, 'clock': dict(style, transparency=45)}
+        assert bound({'operation': 'update', 'clock': baseline['clock']}) == baseline
+        rejected({'requiredBundle': bundle, 'shade': shade, 'clock': {'glass': 101}}, 'диапазона')
         for identity in ['app.taiga.browser.agent',False]:
             rejected({'requiredBundle':identity,'operation':'update','shade':shade},'другого экземпляра')
         rejected({'requiredBundle':bundle,'operation':'update','unrecognizedPreference':True},'Неизвестная')
@@ -34,7 +50,7 @@ def check(c):
         assert bound({'operation':'show'})==baseline
         wait_for(lambda:bool(windows()-before))
         return {'complete':True,'build':c('status',{})['build'],'onlyIsolatedProfile':True,
-                'boundDefaultRead':True,'boundExplicitRead':True,'boundUpdateAndRestore':True,
+                'boundDefaultRead':True,'boundExplicitRead':True,'boundUpdateAndRestore':True,'clockPatchAndRestore':True,'wallpaperAndFrostRestored':True,
                 'boundSettingsWindowShown':True,'wrongBundleAndTypeRejected':True,
                 'unknownPreferenceRejected':True,'malformedOperationsRejected':True,
                 'outOfRangeRejected':True,'finalPreferencesExact':c('settings',{})==baseline}

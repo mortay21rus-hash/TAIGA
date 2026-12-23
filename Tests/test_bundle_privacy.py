@@ -37,12 +37,32 @@ class BundlePrivacyTests(unittest.TestCase):
             html = gzip.compress(b'<title>$i18n{title}</title><style></style>')
             js = gzip.compress((logo * 2 + promo +
                                 'id="web-store-icon" icon="extensions-icons:web_store-custom"').encode())
-            offset = 12 + 3 * 6
+            english = locale.parents[1] / 'en.lproj/locale.pak'
+            english.parent.mkdir()
+            shutil.copyfile(locale, english)
+            modules = {
+                18700: html, 18701: js,
+                52477: gzip.compress(b'fetch(Q(e,t)).then(s=>s.json());this.locale=t.navigatorLanguage||"en-US"'),
+                53016: b'window.matchMedia("(prefers-color-scheme: dark)").matches;'
+                       b'this.#o.addEventListener("change",this.#e)',
+                53018: b'name:"language",type:e.Settings.SettingType.ENUM,defaultValue:"en-US"',
+            }
+            index = struct.pack('<IBxxxHH', 5, 1, len(modules), 0)
+            offset = len(index) + (len(modules) + 1) * 6
+            for key, data in modules.items():
+                index += struct.pack('<HI', key, offset)
+                offset += len(data)
             (locale.parents[1] / 'resources.pak').write_bytes(
-                struct.pack('<IBxxxHHHIHIHI', 5, 1, 2, 0, 18700, offset, 18701, offset + len(html),
-                            0, offset + len(html) + len(js)) + html + js)
+                index + struct.pack('<HI', 0, offset) + b''.join(modules.values()))
+            for path in ['Vendor/DevTools', 'Resources/ru.lproj', 'Resources/en.lproj']:
+                shutil.copytree(script.parents[1] / path, source / path)
+            (source / 'Scripts').mkdir()
+            shutil.copyfile(script.parent / 'devtools-theme.js', source / 'Scripts/devtools-theme.js')
             shutil.copyfile(script.parents[1] / 'Resources/AppIcon.icns', source / 'Resources/AppIcon.icns')
             (cef / 'include').mkdir()
+            (cef / 'include/cef_pack_resources.h').write_text(
+                '#define CORE_I18N_I18N_JS 52477\n#define UI_SETTINGS_SETTINGS_JS 53018\n'
+                '#define UI_LEGACY_THEME_SUPPORT_THEME_SUPPORT_JS 53016\n')
             (cef / 'include/cef_pack_strings.h').write_text('#define IDS_PRODUCT_NAME 103\n')
             (cef / 'include/cef_version.h').write_text(
                 '#define CEF_COMMIT_HASH "cf671c072925b27823a61181152f4f288e8e4306"\n'
@@ -73,12 +93,22 @@ class BundlePrivacyTests(unittest.TestCase):
             self.assertEqual((app / 'Contents/Helpers/TAIGA Activation').read_bytes(), b'fixture activation')
             manager = app / 'Contents/Resources/ExtensionManager'
             self.assertIn('Расширения · TAIGA', (manager / 'extensions.html').read_text())
+            self.assertIn('Extensions · TAIGA', (manager / 'extensions-en.html').read_text())
+            tools = manager.parent / 'DevTools'
+            self.assertIn('Элементы', (tools / 'i18n.js').read_text())
+            self.assertIn('browserLanguage', (tools / 'settings.js').read_text())
+            self.assertIn('taiga-theme', (tools / 'theme.js').read_text())
+            self.assertTrue((tools / 'LICENSE').is_file())
+            self.assertTrue((manager.parent / 'branding-en.json').is_file())
+            self.assertTrue((manager.parent / 'en.lproj/InfoPlist.strings').is_file())
             self.assertEqual((manager / 'extensions.js').read_text().count('data-taiga-mark'), 2)
             return (plistlib.loads((app / 'Contents/Info.plist').read_bytes()),
                     json.loads((app / 'Contents/Resources/engine.json').read_text()))
 
     def test_browser_bundle_describes_bluetooth_needed_for_site_sign_in(self):
         info, _ = self.bundle_fixture()
+        self.assertEqual(info['CFBundleDevelopmentRegion'], 'ru')
+        self.assertEqual(info['CFBundleLocalizations'], ['ru', 'en'])
         reason = info.get('NSBluetoothAlwaysUsageDescription')
         self.assertIsInstance(reason, str, 'macOS terminates Bluetooth sign-in without this declaration')
         self.assertTrue(reason.strip())

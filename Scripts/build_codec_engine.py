@@ -184,7 +184,7 @@ def manifest_for_build(pin, gn, built_framework):
             'sessionStorageRestore': True, 'sessionCookieRestore': True,
             'lifecycleHandlerFreeze': True,
             'dynamicFrameFreeze': True, 'hiddenWindowSurfaceEviction': True,
-            'googleServicePrivacy': True, 'hiddenRootOverlayRelease': True,
+            'googleServicePrivacy': True, 'hiddenRootOverlayRelease': True, 'sitePrivacy': True,
         },
         'cefPatchSHA256': sha(SOURCE/'Vendor/cef-taiga.patch'),
         'chromiumPatchSHA256': sha(SOURCE/'Vendor/chromium-taiga.patch'),
@@ -220,6 +220,7 @@ def manifest_for_build(pin, gn, built_framework):
         'cefDownloadShutdownPatchSHA256': sha(SOURCE/'Vendor/cef-taiga-download-shutdown.patch'),
         'chromiumDownloadShutdownPatchSHA256': sha(engine_patch(SOURCE, pin.chromium_version, 'chromium-taiga-download-shutdown.patch')),
         'startupPrivacyPatchSHA256': sha(SOURCE/'Vendor/chromium-taiga-startup-privacy.patch'),
+        'sitePrivacyPatchSHA256': sha(SOURCE/'Vendor/chromium-taiga-site-privacy.patch'),
         'googlePrivacyPatchSHA256': sha(SOURCE/'Vendor/chromium-taiga-google-privacy.patch'),
         'sessionPatchSHA256': sha(SOURCE/'Vendor/chromium-taiga-session.patch'),
         'navigationPatchSHA256': sha(SOURCE/'Vendor/cef-taiga-navigation.patch'),
@@ -294,7 +295,8 @@ def build_selected(args, pin, work):
     upstream=upstream_chromium_patches(cef,chromium,env)
     patch_series(chromium,upstream+[SOURCE/'Vendor/chromium-taiga.patch',SOURCE/'Vendor/chromium-taiga-history.patch',SOURCE/'Vendor/chromium-taiga-packages.patch',SOURCE/'Vendor/chromium-taiga-activation.patch',SOURCE/'Vendor/chromium-taiga-session.patch',SOURCE/'Vendor/chromium-taiga-package-activation.patch',engine_patch(SOURCE, pin.chromium_version, 'chromium-taiga-download-shutdown.patch'),SOURCE/'Vendor/chromium-taiga-startup-privacy.patch',SOURCE/'Vendor/chromium-taiga-fullscreen.patch',SOURCE/'Vendor/chromium-taiga-initial-visibility.patch',SOURCE/'Vendor/chromium-taiga-cdp-profile.patch',SOURCE/'Vendor/chromium-taiga-cdp-target.patch',SOURCE/'Vendor/chromium-taiga-fake-audio-input.patch',SOURCE/'Vendor/chromium-taiga-embedded-focus.patch',engine_patch(SOURCE, pin.chromium_version, 'chromium-taiga-fdm-routing.patch'),SOURCE/'Vendor/chromium-taiga-session-storage.patch',SOURCE/'Vendor/chromium-taiga-memory-state-flush.patch',SOURCE/'Vendor/chromium-taiga-safe-browsing.patch',SOURCE/'Vendor/chromium-taiga-history-scroll.patch',SOURCE/'Vendor/chromium-taiga-hidden-window-surfaces.patch',
                                SOURCE/'Vendor/chromium-taiga-hidden-root-overlay.patch',
-                               SOURCE/'Vendor/chromium-taiga-google-privacy.patch'])
+                               SOURCE/'Vendor/chromium-taiga-google-privacy.patch',
+                               SOURCE/'Vendor/chromium-taiga-site-privacy.patch'])
     if args.mode=='preflight':
         if not (configured/'build.ninja').exists():raise SystemExit('Generate the build configuration with --mode build before running --mode preflight.')
         targets=['obj/cef/libcef_static/devtools_controller.o','obj/cef/libcef_static/chrome_browser_delegate.o','obj/chrome/browser/devtools/devtools/chrome_devtools_session.o','obj/chrome/browser/devtools/devtools/extensions_handler.o','obj/components/history/core/browser/browser/history_backend.o','obj/components/history/core/browser/browser/history_service.o','obj/chrome/browser/ui/views/toolbar/impl/toolbar_view.o','obj/chrome/browser/ui/views/frame/browser_native_widget_mac_impl/browser_native_widget_mac.o','obj/chrome/browser/ui/views/frame/browser_frame_view_mac/browser_frame_view_mac.o','obj/chrome/browser/ui/views/extensions/extension_popup_impl/extension_popup.o']

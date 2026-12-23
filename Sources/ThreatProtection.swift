@@ -2,9 +2,15 @@ import Foundation
 import Observation
 
 @MainActor @Observable final class ThreatProtection {
- private static let key = "TAIGA.threatProtection"
+ enum ListKind { case threats, trackers }
+ private let kind: ListKind
+ private let key: String
  private nonisolated static let maximumBytes = 8 * 1024 * 1024
  private static let refreshInterval: TimeInterval = 12 * 60 * 60
+ private static let trackerSources = [
+  URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/light-onlydomains.txt")!,
+  URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/light-onlydomains.txt")!,
+ ]
  private static let sources = [
   URL(string: "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/wildcard/tif.mini-onlydomains.txt")!,
   URL(string: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt")!,
@@ -25,7 +31,9 @@ import Observation
  @ObservationIgnored private var observedCacheDate: Date?
  @ObservationIgnored private var download: Task<Void, Never>?
 
- init(directory: URL) {
+ init(directory: URL, kind: ListKind = .threats) {
+  self.kind = kind
+  key = kind == .threats ? "TAIGA.threatProtection" : "TAIGA.trackerProtection"
   let environment = ProcessInfo.processInfo.environment
   let bundle = Bundle.main.bundleIdentifier
   let installed = bundle == "app.taiga.browser" || AppConfiguration.isDedicatedAgent
@@ -34,8 +42,8 @@ import Observation
   let root = installed && normalLocation
    ? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("app.taiga.protection", isDirectory: true)
    : directory.appendingPathComponent("ThreatProtection", isDirectory: true)
-  cache = root.appendingPathComponent("domains.txt")
-  enabled = AppConfiguration.defaults.object(forKey: Self.key) as? Bool ?? true
+  cache = root.appendingPathComponent(kind == .threats ? "domains.txt" : "trackers.txt")
+  enabled = AppConfiguration.defaults.object(forKey: key) as? Bool ?? true
   canRefresh = !AppConfiguration.isPrivate && !test && (installed || bundle == "app.taiga.browser.dev")
   automatic = canRefresh && installed && normalLocation
  }
@@ -51,7 +59,7 @@ import Observation
 
  func setEnabled(_ next: Bool) {
   guard canChange, enabled != next else { return }
-  defaults.set(next, forKey: Self.key)
+  defaults.set(next, forKey: key)
   enabled = next
   if next {
    lastAttempt = nil
@@ -59,7 +67,7 @@ import Observation
   } else {
    stop()
    dismissDownloadWarning()
-   TAEngineClearThreatDomains()
+   if kind == .threats { TAEngineClearThreatDomains() } else { TAEngineClearTrackerDomains() }
    count = 0
    lastUpdated = nil
    observedCacheDate = nil
@@ -84,7 +92,7 @@ import Observation
   download = Task { [weak self] in
    guard let self else { return }
    defer { self.download = nil; self.updating = false }
-   for url in Self.sources {
+   for url in self.kind == .threats ? Self.sources : Self.trackerSources {
     do {
      let data = try await TranslationAssetDownload.download(from: url, bytes: Self.maximumBytes, progress: { _ in }) { file in
       try SessionImportStore.readFile(file, limit: Self.maximumBytes, cancellable: false)
@@ -125,7 +133,10 @@ import Observation
 
  @discardableResult private func replaceList(_ data: Data, date: Date) -> Bool {
   let parsed = data.withUnsafeBytes { bytes in
-   TAEngineReplaceThreatDomains(bytes.baseAddress?.assumingMemoryBound(to: CChar.self), Int32(bytes.count))
+   let address = bytes.baseAddress?.assumingMemoryBound(to: CChar.self)
+   return kind == .threats
+    ? TAEngineReplaceThreatDomains(address, Int32(bytes.count))
+    : TAEngineReplaceTrackerDomains(address, Int32(bytes.count))
   }
   guard parsed > 0 else { return false }
   count = Int(parsed)
@@ -158,7 +169,7 @@ extension BrowserModel {
    tab.restorationURL = nil
    tab.loading = false
    tab.error = nil
-   if tab.isNewTab { tab.title = "Новая вкладка"; tab.favicon = nil; tab.faviconData = nil }
+   if tab.isNewTab { tab.title = BrowserUI.string("Новая вкладка"); tab.favicon = nil; tab.faviconData = nil }
    if selected == tab.id { address = tab.displayAddress }
    if tabs.contains(where: { $0 === tab }) { scheduleSave() }
   }

@@ -21,9 +21,9 @@ struct BookmarkImportButton: View {
   }
  }
  private func chooseFile() {
-  guard let window = model.coordinator?.bookmarksWindow else { return }
+  guard let window = model.coordinator?.window else { return }
   let panel = NSOpenPanel(); panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-  panel.title = "Импорт закладок"; panel.message = "Выбери экспорт HTML, копию закладок TAIGA или файл Bookmarks. Сначала откроется предварительный просмотр."
+  panel.title = BrowserUI.string("Импорт закладок"); panel.message = BrowserUI.string("Выбери экспорт HTML, копию закладок TAIGA или файл Bookmarks. Сначала откроется предварительный просмотр.")
   panel.beginSheetModal(for: window) { response in if response == .OK, let source = panel.url { prepare(source) } }
  }
  var body: some View {
@@ -32,13 +32,10 @@ struct BookmarkImportButton: View {
     ProgressView().controlSize(.small)
     Button("Отмена") { cancel() }
    } else {
-    Menu {
-     Button("Из Яндекс Браузера…") { prepare(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Yandex/YandexBrowser/Default/Bookmarks")) }
-     Button("Из файла…") { chooseFile() }
-    } label: { Label("Импорт", systemImage: "square.and.arrow.down") }
+    Button("Импорт…", systemImage: "square.and.arrow.down", action: chooseFile)
      .disabled(model.bookmarkStoreError != nil)
    }
-  }.sheet(item: $preview) { BookmarkImportSheet(model: model, preview: $0) }
+  }.springSheet(item: $preview) { BookmarkImportSheet(model: model, preview: $0) }
    .alert("Импорт закладок", isPresented: Binding(get: { !error.isEmpty }, set: { if !$0 { error = "" } })) { Button("OK") { error = "" } } message: { Text(error) }
    .onChange(of: model.profile) { cancel(); preview = nil }
    .onDisappear { cancel() }
@@ -52,7 +49,7 @@ private struct BookmarkImportSheet: View {
  @State private var dialogID = UUID()
  var body: some View {
   VStack(alignment: .leading, spacing: 16) {
-   Text("Импорт закладок").font(.headline)
+   PanelHeading(title: "Импорт закладок", symbol: "star.fill", color: .orange, compact: true)
    Text(preview.source.path).font(.caption).foregroundStyle(.secondary).lineLimit(3)
    Text("Профиль: \(BrowserModel.profiles.first { $0.0 == preview.profile }?.1 ?? preview.profile)")
    Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
@@ -73,7 +70,7 @@ private struct BookmarkImportSheet: View {
      do { try model.commitBookmarkImport(preview); dismiss() } catch { self.error = error.localizedDescription }
     }.keyboardShortcut(.defaultAction)
    }
-  }.padding(24).frame(width: 450)
+  }.padding(24).frame(width: 450).panelBackground()
    .onAppear { model.nativeSheet = (dialogID, { dismiss() }) }
    .onDisappear { if model.nativeSheet?.id == dialogID { model.nativeSheet = nil } }
  }

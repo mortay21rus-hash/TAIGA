@@ -114,6 +114,38 @@ class LocalTransportTests(unittest.TestCase):
 
 
 class MCPTests(unittest.TestCase):
+ def test_new_tab_clock(self):
+  settings = next(t for t in mcp.TOOLS if t['name'] == 'taiga_settings')
+  clock = settings['inputSchema']['properties']['clock']
+  self.assertFalse(clock['additionalProperties'])
+  self.assertEqual(clock['properties']['font']['enum'], ['system', 'rounded', 'serif', 'monospaced'])
+  self.assertEqual(clock['properties']['width']['maximum'], 150)
+  self.assertEqual(clock['properties']['transparency']['maximum'], 100)
+  props = settings['inputSchema']['properties']
+  self.assertEqual(props['startPageFrost']['maximum'], 100)
+  self.assertEqual(props['clockUsesPageFrost']['type'], 'boolean')
+  self.assertEqual(props['wallpaperSeason']['enum'], ['automatic', 'spring', 'summer', 'autumn', 'winter'])
+  self.assertEqual(len(props['wallpaperPreset']['enum']), 9)
+  self.assertEqual(clock['properties']['glass']['minimum'], 0)
+
+ def test_browser_themes(self):
+  settings = next(t for t in mcp.TOOLS if t['name'] == 'taiga_settings')
+  themes = settings['inputSchema']['properties']['theme']['enum']
+  self.assertEqual(themes[:3], ['system', 'light', 'dark'])
+  hues = {'blue', 'turquoise', 'green', 'yellow', 'orange', 'coral', 'purple'}
+  self.assertEqual(len(themes), 31)
+  for style in ('pastel', 'bright', 'solid', 'contrast'):
+   self.assertEqual({name.split('-', 1)[1] for name in themes if name.startswith(style + '-')}, hues)
+
+ def test_tab_wrap_setting_and_explicit_import_sources(self):
+  tools = {item['name']: item for item in mcp.TOOLS}
+  setting = tools['taiga_settings']['inputSchema']['properties']['tabWrapMode']
+  self.assertEqual(setting['enum'], ['expand', 'compact'])
+  self.assertEqual(tools['taiga_settings']['inputSchema']['properties']['blurPanels']['type'], 'boolean')
+  for name in ['taiga_migration', 'taiga_site_zoom', 'taiga_start_tiles']:
+   self.assertNotIn('yandex', json.dumps(tools[name]).lower())
+   self.assertIn('path', tools[name]['inputSchema']['properties'])
+
  def test_read_only_evaluate_uses_guarded_protocol_on_the_exact_tab(self):
   tool = next(t for t in mcp.TOOLS if t['name'] == 'taiga_evaluate')
   self.assertEqual(tool['inputSchema']['properties'].get('readOnly', {}).get('type'), 'boolean')

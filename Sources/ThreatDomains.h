@@ -13,8 +13,8 @@ constexpr int maximumBytes = 8 * 1024 * 1024;
 
 class Domains {
  public:
-  static std::optional<Domains> Parse(std::string_view source) {
-   constexpr std::string_view title = "# Title: HaGeZi's Threat Intelligence Feeds - mini version";
+  static std::optional<Domains> Parse(std::string_view source, bool trackers = false) {
+   const std::string_view title = trackers ? "# Title: HaGeZi's Multi LIGHT - basic protection" : "# Title: HaGeZi's Threat Intelligence Feeds - mini version";
    constexpr std::string_view countPrefix = "# Number of entries: ";
    if (source.size() > maximumBytes || !source.starts_with(title) || !source.ends_with('\n'))
     return std::nullopt;

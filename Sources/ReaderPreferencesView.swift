@@ -41,9 +41,9 @@ struct ReaderPreferencesPopover: View {
  @Environment(\.dismiss) private var dismiss
  var body: some View {
   VStack(alignment: .leading, spacing: 0) {
-   Text("Режим чтения").font(.title2).padding([.top, .horizontal], 20)
-   Form { ReaderPreferencesControls(model: model) }.formStyle(.grouped)
+   PanelHeading(title: "Режим чтения", symbol: "book.fill", color: .teal, compact: true).padding([.top, .horizontal], 20)
+   Form { ReaderPreferencesControls(model: model) }.formStyle(.grouped).scrollContentBackground(.hidden)
    Button("Включить / выключить") { dismiss(); model.toggleReader() }.buttonStyle(.borderedProminent).padding([.bottom, .horizontal], 20)
-  }.frame(width: 390, height: 350)
+  }.frame(width: 390, height: 370).panelBackground()
  }
 }

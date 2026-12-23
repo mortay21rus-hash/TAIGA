@@ -7,11 +7,14 @@ extension BrowserModel {
 
 @MainActor final class TestWindow { func makeKeyAndOrderFront(_ sender: Any?) {} }
 @MainActor final class TestInternalPages { func refresh(_ instance: BrowserInstance) {} }
+@MainActor final class TestPageBackdrop { func refresh() {} }
 @MainActor final class TestTaskManager { func show() {} }
 @MainActor final class WindowCoordinator {
  func stopSpeech(tab: String? = nil) {}
  func historyAction() {}
  let window = TestWindow()
+ let pageBackdrop = TestPageBackdrop()
+ var hiddenWindowSince: Date?
  let internalPages = TestInternalPages()
  let taskManager = TestTaskManager()
  var hasAttachedSheet = false
@@ -26,7 +29,7 @@ extension BrowserModel {
  func openFileAction() {}
  func showBrowser(activate: Bool = false) {}
  func showDownloads() {}
- func layout() {}; func updateAppearance() {}; func refreshWallpaper() {}; func showSettings() {}; func showBookmarks() {}; func findAction() {}; func findNextAction() {}; func findPreviousAction() {}; func fullscreenAction() {}; func closeAction() {}
+ func layout() {}; func updateAppearance() {}; func refreshWallpaper(reload: Bool = false) {}; func showSettings() {}; func showBookmarks() {}; func findAction() {}; func findNextAction() {}; func findPreviousAction() {}; func fullscreenAction() {}; func closeAction() {}
  func updateStartVisibility() {}
  func endPageFullscreen() {}
  func pageFullscreenChanged(_ instance: BrowserInstance, active: Bool) {}
@@ -65,6 +68,9 @@ struct EngineCall: Equatable { var id: String; var generation: String = "" }
 @_cdecl("TAEngineSelect") func fakeSelect(_ id: UnsafePointer<CChar>, _ wakeURL: UnsafePointer<CChar>?, _ wakeRequest: Int32) {}
 @_cdecl("TAEngineNavigate") func fakeNavigate(_ id: UnsafePointer<CChar>, _ url: UnsafePointer<CChar>) { MainActor.assumeIsolated { TestEngine.navigations.append((String(cString: id), String(cString: url))) } }
 @_cdecl("TAEngineReplaceThreatDomains") func fakeReplaceThreatDomains(_ bytes: UnsafePointer<CChar>?, _ length: Int32) -> Int32 { 0 }
+@_cdecl("TAEngineReplaceTrackerDomains") func fakeReplaceTrackerDomains(_ bytes: UnsafePointer<CChar>?, _ length: Int32) -> Int32 { 0 }
+@_cdecl("TAEngineClearTrackerDomains") func fakeClearTrackerDomains() {}
+@_cdecl("TAEngineCleanLink") func fakeCleanLink(_ url: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { nil }
 @_cdecl("TAEngineClearThreatDomains") func fakeClearThreatDomains() {}
 @_cdecl("TAEngineAction") func fakeAction(_ id: UnsafePointer<CChar>, _ action: Int32) {}
 @_cdecl("TAEngineCopySearchTemplate") func fakeSearchTemplate(_ profile: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { nil }
@@ -78,6 +84,8 @@ struct EngineCall: Equatable { var id: String; var generation: String = "" }
 @_cdecl("TAEngineSuspend") func fakeSuspend(_ id: UnsafePointer<CChar>) { MainActor.assumeIsolated { TestEngine.closes.append(String(cString: id)) } }
 @_cdecl("TAEngineSaveSessionStorageTabs") func fakeSaveStorageTabs(_ profile: UnsafePointer<CChar>, _ tabs: UnsafePointer<CChar>) -> Bool { true }
 @_cdecl("TAEnginePlace") func fakePlace(_ tab: UnsafePointer<CChar>, _ x: Double, _ y: Double, _ w: Double, _ h: Double, _ visible: Bool) {}
+@_cdecl("TAEngineAwaitsFirstEmbeddedShow") func fakeAwaitsFirstShow(_ id: UnsafePointer<CChar>) -> Bool { false }
+@_cdecl("TAEnginePointerSurfaceIsHidden") func fakePointerSurfaceIsHidden(_ id: UnsafePointer<CChar>) -> Bool { false }
 @_cdecl("TAEngineCopyContentDefaults") func fakeCopyContentDefaults(_ profile: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { nil }
 @_cdecl("TAEngineSetContentDefault") func fakeSetContentDefault(_ profile: UnsafePointer<CChar>, _ key: UnsafePointer<CChar>, _ value: UnsafePointer<CChar>) -> Bool { false }
 @_cdecl("TAEngineCopySitePermissions") func fakeCopySitePermissions(_ tab: UnsafePointer<CChar>, _ generation: UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? { nil }

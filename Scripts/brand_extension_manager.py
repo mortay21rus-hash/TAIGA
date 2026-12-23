@@ -80,4 +80,5 @@ def write_extension_manager(cef, icon, destination):
     script = script.replace(store, 'id="web-store-icon" icon="extensions-icons:chrome-extension"')
     destination.mkdir(parents=True, exist_ok=True)
     (destination / 'extensions.html').write_text(html, encoding='utf-8')
+    (destination / 'extensions-en.html').write_text(html.replace('Расширения · TAIGA', 'Extensions · TAIGA'), encoding='utf-8')
     (destination / 'extensions.js').write_text(script, encoding='utf-8')

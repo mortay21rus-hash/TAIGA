@@ -14,16 +14,13 @@ struct SiteZoomImportButton: View {
     Text("Читаю настройки масштаба…").font(.caption)
     Button("Отмена", action: cancel)
    } else {
-    Menu {
-     Button("Из Яндекс Браузера…") { prepare(SessionImportStore.yandexPreferences) }
-     Button("Из файла Preferences…", action: chooseFile)
-    } label: { Label("Перенести масштаб сайтов…", systemImage: "plus.magnifyingglass") }
+    Button("Масштаб сайтов…", systemImage: "plus.magnifyingglass", action: chooseFile)
     .disabled(!model.canReadSiteZoom)
    }
   }
   .onChange(of: model.profile) { cancel(); preview = nil }
   .onDisappear(perform: cancel)
-  .sheet(item: $preview) { reviewed in
+  .springSheet(item: $preview) { reviewed in
    review(reviewed)
   }
   .alert("Перенос масштаба сайтов", isPresented: Binding(get: { notice != nil }, set: { if !$0 { notice = nil } })) {
@@ -33,7 +30,7 @@ struct SiteZoomImportButton: View {
 
  private func review(_ reviewed: SiteZoomPreview) -> some View {
   VStack(alignment: .leading, spacing: 12) {
-   Text("Перенос масштаба сайтов").font(.headline)
+   PanelHeading(title: "Перенос масштаба сайтов", symbol: "plus.magnifyingglass", color: .blue, compact: true)
    Text("Для сайтов со своим масштабом в TAIGA сохранятся текущие значения. Общий масштаб профиля останется прежним.")
    List(reviewed.plan.rows) { row in
     HStack {
@@ -59,17 +56,11 @@ struct SiteZoomImportButton: View {
      .keyboardShortcut(.defaultAction).disabled(importing || reviewed.plan.additions.isEmpty)
    }
   }
-  .padding(20).frame(width: 490)
+  .padding(20).frame(width: 490).panelBackground()
   .interactiveDismissDisabled(importing)
  }
  private func chooseFile() {
-  let panel = NSOpenPanel()
-  panel.message = "Выбери файл Preferences из профиля браузера."
-  panel.canChooseDirectories = false
-  panel.allowsMultipleSelection = false
-  panel.begin { response in
-   if response == .OK, let url = panel.url { prepare(url) }
-  }
+  model.chooseImportSource("Выберите файл Preferences из профиля браузера.", action: prepare)
  }
  private func prepare(_ source: URL) {
   preparing = Task {

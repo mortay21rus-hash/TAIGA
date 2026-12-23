@@ -2,9 +2,6 @@ import Foundation
 @main struct CoreTests {
  static func main() throws {
   func check(_ condition: Bool, _ name: String) { if !condition { fatalError(name) }; print("PASS \(name)") }
-  check(TabGeometry.rows(width: 900, count: 15) == 3, "15 tabs wrap to 3 rows at 900 points")
-  check(TabGeometry.rows(width: 1400, count: 15) == 2, "15 tabs wrap to 2 rows on wide window")
-  check(TabGeometry.rows(width: 90, count: 3) == 3, "narrow windows never divide by zero")
   check(BrowserAddress.resolve("пример.рф").scheme == "https", "unicode host is a URL")
   check(BrowserAddress.resolve("погода завтра").host == "yandex.ru", "words become Yandex search")
   check(BrowserAddress.resolve("localhost:8080").scheme == "http", "localhost uses HTTP")
@@ -22,15 +19,38 @@ import Foundation
   check(BrowserAddress.extensionManagerDisplayURL("chrome://extensions/shortcuts") == "taiga://extensions/shortcuts", "manager shortcut routes keep their visible path")
   check(BrowserAddress.canonicalTabURL("taiga://extensions/shortcuts") == "chrome://extensions/shortcuts", "new or restored manager tabs use the engine URL")
   check(BrowserAddress.extensionManagerDisplayURL("https://extensions/") == nil && BrowserAddress.resolve("taiga://extensions@other/").host == "yandex.ru", "manager aliases cannot remap other origins")
-  check(CompactChrome.height(width: 1360, itemWidths: [154, 28]) == 80, "single tab chrome matches Yandex 80pt")
-  check(CompactChrome.height(width: 1360, itemWidths: Array(repeating: 154, count: 15) + [28]) == 112, "extra tab row adds only 32pt")
-  check(CompactChrome.height(width: 900, itemWidths: Array(repeating: 154, count: 100) + [28]) == 112, "many wrapped tabs cap chrome at two visible rows")
-  let placements = CompactChrome.placements(width: 900, itemWidths: [34, 34] + Array(repeating: 154, count: 15) + [28])
-  check(placements.allSatisfy { $0.x >= 8 && $0.x + $0.width <= 892 }, "mixed pinned and normal tabs never overflow")
-  let overflowing = CompactChrome.placements(width: 1360, itemWidths: Array(repeating: 154, count: 20) + [28])
-  check(overflowing.count == 21 && (overflowing.last?.y ?? 0) > 36 && overflowing.allSatisfy { $0.x >= 92 && $0.x + $0.width <= 1352 }, "a third content row stays scrollable and clear of the native window controls")
-  let twoRows = CompactChrome.placements(width: 1360, itemWidths: Array(repeating: 154, count: 15) + [28])
-  check(twoRows.contains { $0.y == 36 && $0.x == 8 }, "non-scrolling rows retain the full compact width")
+  let roomy = TabStrip(width: 1360, count: 6)
+  check(roomy.visibleHeight == 36 && roomy.layout(pinned: 0, mode: .compact).tabWidth == 154, "both modes start with full-size tabs")
+  let crowded = TabStrip(width: 900, count: 15)
+  let squeezed = crowded.layout(pinned: 2, mode: .expand)
+  check(squeezed.height == 36 && (34..<154).contains(squeezed.tabWidth) && squeezed.frames.prefix(3).allSatisfy { $0.width == 34 }, "shrink only ordinary tabs before wrapping")
+  check(squeezed.frames == crowded.layout(pinned: 2, mode: .compact).frames, "mode has no effect on a single row")
+  let exact = TabStrip(width: 926, count: 20).layout(pinned: 0, mode: .expand)
+  check(exact.height == 36 && exact.tabWidth == 34 && exact.frames.last!.x + 28 == 918, "last icon and plus button fit at the exact threshold")
+  let overflow = TabStrip(width: 925.5, count: 20)
+  let expanded = overflow.layout(pinned: 2, mode: .expand)
+  let compact = overflow.layout(pinned: 2, mode: .compact)
+  check(expanded.height == 68 && expanded.tabWidth >= 70 && expanded.frames.dropFirst(3).dropLast().allSatisfy { $0.width == expanded.tabWidth }, "half a point below the threshold re-expands both rows evenly")
+  check(compact.height == 68 && compact.frames.dropLast().allSatisfy { $0.width == 34 } && compact.frames.last!.width == 28, "icon mode keeps even the last tab compact")
+  check(compact.frames.contains { $0.y == 36 && $0.x == 8 }, "two non-scrolling rows use the full second row")
+  for width in [90.0, 760, 900, 925.5, 1360, 1920] {
+   for count in 0...125 {
+    let strip = TabStrip(width: width, count: count)
+    let minimum = strip.layout(pinned: 0, mode: .compact)
+    for pinned in Set([0, 1, count / 2, count]) where pinned <= count {
+     let layout = strip.layout(pinned: pinned, mode: .expand)
+     let frames = layout.frames
+     precondition(layout.height == minimum.height && min(layout.height, 68) == strip.visibleHeight)
+     precondition(frames.count == count + 2 && frames[0].y == 4 && frames[count].y == frames[count + 1].y)
+     for (i, frame) in frames.enumerated() {
+      precondition(frame.x >= (layout.height > 68 && width >= 760 ? 92 : 8) && frame.x + frame.width <= width - 8)
+      precondition(i > pinned || frame.width == 34)
+      if i > 0 && frame.y == frames[i - 1].y { precondition(frame.x >= frames[i - 1].x + frames[i - 1].width + 4) }
+     }
+    }
+   }
+  }
+  check(TabStrip(width: 900, count: 100).layout(pinned: 4, mode: .compact).height > 68, "scrolling rows stay clear of window controls and expansion never costs another row")
   let tab = SavedTab(id: "test", url: "https://example.com", title: "Example", pinned: true)
   let session = SavedSession(tabs: [tab], selected: "test")
   let decoded = try JSONDecoder().decode(SavedSession.self, from: JSONEncoder().encode(session))

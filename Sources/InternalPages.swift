@@ -32,7 +32,7 @@ import ImageIO
           let id = frame["id"] as? String else { return }
     let world = try await model.devtools(instance.id, "Page.createIsolatedWorld", ["frameId": id, "worldName": "TAIGA Internal Pages"])
     guard let context = world["executionContextId"] as? Int else { return }
-    let configuration = String(decoding: try JSONSerialization.data(withJSONObject: ["theme": model.preferences.theme, "logo": self?.logo ?? ""]), as: UTF8.self)
+    let configuration = String(decoding: try JSONSerialization.data(withJSONObject: ["theme": model.interfaceTheme, "logo": self?.logo ?? "", "language": BrowserUI.english ? "en" : "ru"]), as: UTF8.self)
     _ = try await model.evaluate("(\(source))(\(configuration))", tab: instance.id, contextID: context)
    } catch { /* Navigation may replace an internal document during styling. */ }
   }

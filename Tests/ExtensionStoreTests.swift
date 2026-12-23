@@ -61,11 +61,11 @@ import Foundation
   var anonymousOther = oldPackage; anonymousOther.id = nil
   check(ExtensionCodeStore.preferredPackages([anonymous, anonymousOther]).map(\.path) == ["/new", "/old"], "packages without a stable public identity remain independent")
 
-  let yandex = root.appendingPathComponent("Yandex"), imported = root.appendingPathComponent("Extensions")
+  let sourceProfile = root.appendingPathComponent("source profile"), imported = root.appendingPathComponent("Extensions")
   let extensionID = "adjafimgpcmamlejcmfddlakenbeophh", publicKey = "AQID"
   let target = imported.appendingPathComponent(extensionID)
   func makePackage(id: String, version: String, contents: String, manifestVersion: Int = 3, key: String? = nil) throws -> URL {
-   let package = yandex.appendingPathComponent("Extensions/\(id)/\(version)_0")
+   let package = sourceProfile.appendingPathComponent("Extensions/\(id)/\(version)_0")
    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
    var manifest: [String: Any] = ["manifest_version": manifestVersion, "version": version, "name": "Example"]
    manifest["key"] = key
@@ -77,7 +77,7 @@ import Foundation
    ["path": path ?? "\(id)/\(version)_0", "manifest": ["key": key, "version": version], "disable_reasons": reasons]
   }
   func preferences(_ settings: [String: Any]) throws {
-   try JSONSerialization.data(withJSONObject: ["extensions": ["settings": settings]]).write(to: yandex.appendingPathComponent("Secure Preferences"))
+   try JSONSerialization.data(withJSONObject: ["extensions": ["settings": settings]]).write(to: sourceProfile.appendingPathComponent("Secure Preferences"))
   }
   func readManifest(_ folder: URL) throws -> [String: Any] {
    try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("manifest.json"))) as! [String: Any]
@@ -87,35 +87,35 @@ import Foundation
   let active = try makePackage(id: extensionID, version: "1.10", contents: "current code")
   _ = try makePackage(id: extensionID, version: "2.0", contents: "unreferenced folder")
   try preferences([extensionID: state(version: "1.9")])
-  let initial = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: [source.path])
+  let initial = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: [source.path])
   check(try initial.changed == 1 && initial.sources == [source.path, target.path] && (readManifest(target))["version"] as? String == "1.9", "first import selects the registered version and preserves other source paths")
   try preferences([extensionID: state(version: "1.10")])
-  let updated = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: initial.sources)
+  let updated = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: initial.sources)
   let targetManifest = try readManifest(target)
   check(try updated.changed == 1 && updated.sources == initial.sources && targetManifest["version"] as? String == "1.10" && (contents(target)) == "current code", "repeat import updates the manifest and code together using the active version")
   check(try targetManifest["key"] as? String == publicKey && (readManifest(active))["key"] == nil, "identity is restored only in the staged copy")
-  let unchanged = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
+  let unchanged = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
   check(unchanged.changed == 0 && unchanged.unchanged == 1 && unchanged.failed == 0, "same package re-import is idempotent")
   try preferences([extensionID: state(version: "1.9")])
-  let older = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
+  let older = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
   check(try older.unchanged == 1 && (contents(target)) == "current code", "an older active source cannot downgrade the imported package")
   try preferences([extensionID: state(version: "2.0", reasons: [1])])
-  let disabledImport = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
-  check(try disabledImport.changed == 0 && disabledImport.failed == 0 && (contents(target)) == "current code", "disabled Yandex extensions are skipped")
+  let disabledImport = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
+  check(try disabledImport.changed == 0 && disabledImport.failed == 0 && (contents(target)) == "current code", "disabled source profile extensions are skipped")
   _ = try makePackage(id: extensionID, version: "3.0", contents: "legacy code", manifestVersion: 2)
   try preferences([extensionID: state(version: "3.0")])
-  let legacyImport = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
+  let legacyImport = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
   check(try legacyImport.changed == 0 && legacyImport.failed == 0 && (contents(target)) == "current code", "Manifest V2 packages are skipped")
   try preferences([extensionID: state(version: "2.0", path: "\(extensionID)/../\(extensionID)/2.0_0")])
-  let traversal = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
+  let traversal = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
   check(try traversal.failed == 1 && (contents(target)) == "current code", "an invalid active path cannot replace an imported package")
   try preferences([extensionID: state(version: "2.0", key: "BAUG")])
-  let wrongIdentity = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
+  let wrongIdentity = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
   check(try wrongIdentity.failed == 1 && (contents(target)) == "current code", "an identity mismatch preserves the previously imported code")
   let unsafe = try makePackage(id: extensionID, version: "4.0", contents: "unsafe code")
   try FileManager.default.createSymbolicLink(at: unsafe.appendingPathComponent("linked.js"), withDestinationURL: source.appendingPathComponent("background.js"))
   try preferences([extensionID: state(version: "4.0")])
-  let unsafeImport = try YandexExtensionImport.stage(profile: yandex, destination: imported, sources: updated.sources)
+  let unsafeImport = try ProfileExtensionImport.stage(profile: sourceProfile, destination: imported, sources: updated.sources)
   check(try unsafeImport.failed == 1 && (contents(target)) == "current code", "a rejected staging copy leaves the prior package intact")
  }
 }

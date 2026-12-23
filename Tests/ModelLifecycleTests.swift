@@ -1,4 +1,5 @@
 import AppKit
+import JavaScriptCore
 @main struct ModelLifecycleTests {
  @MainActor static func main() async throws {
   _ = NSApplication.shared.setActivationPolicy(.prohibited)
@@ -173,35 +174,51 @@ import AppKit
   let activationA = activationModel.newTab("https://example.test/activation-a")
   let activationB = activationModel.newTab("https://example.test/activation-b")
   let activationC = activationModel.newTab("https://example.test/activation-c")
-  // Chromium is the external boundary; exercise the actual MCP-facing model
-  // with the status observed on the bundled Russian VOT overlay.
-  var overlay: [String: Any] = ["message": "Живые голоса", "status": "success", "loading": "false", "liveVoice": false]
+  // The bundled script now computes the overlay state in an isolated frame.
+  // Supply the player and its DOM fields, and run the actual status parser.
+  var overlay = ["message": "Живые голоса", "status": "success", "loading": "false"]
+  guard let script = videoTranslationControlsScript, let context = JSContext(),
+        let describe = context.evaluateScript("""
+          data => (\(script))().describe({
+            root: {querySelector: () => null},
+            control: {textContent: data.message, dataset: data}
+          })
+          """) else { fatalError("Missing video overlay script") }
   TestEngine.protocolCall = { id, number, method, _ in
-   let result: [String: Any] = method == "Runtime.evaluate" ? ["result": ["type": "object", "value": overlay]] : [:]
+   let result: [String: Any]
+   switch method {
+   case "Page.getFrameTree": result = ["frameTree": ["frame": ["id": "main"]]]
+   case "Page.createIsolatedWorld": result = ["executionContextId": 1]
+   case "Runtime.evaluate":
+    guard var state = describe.call(withArguments: [overlay])?.toDictionary() as? [String: Any] else { fatalError("Invalid overlay state") }
+    state["priority"] = 2
+    result = ["result": ["type": "object", "value": state]]
+   default: result = [:]
+   }
    let generation = activationModel.tabs.first(where: { $0.id == id })?.generation ?? ""
    activationModel.receive(["event": "devtools", "tab": id, "generation": generation, "id": number, "success": true,
     "payload": String(decoding: try! JSONSerialization.data(withJSONObject: result), as: UTF8.self)])
   }
-  let liveStatus = try await activationModel.videoTranslation() as! [String: Any]
+  let liveStatus = try await activationModel.videoTranslation()
   check(liveStatus["liveVoice"] as? Bool == true && liveStatus["message"] as? String == "Живые голоса", "MCP recognizes the confirmed live-voice success state without a nonexistent menu attribute")
   overlay["message"] = "  Живые\u{00a0}голоса\n"
-  let spacedStatus = try await activationModel.videoTranslation() as! [String: Any]
+  let spacedStatus = try await activationModel.videoTranslation()
   check(spacedStatus["liveVoice"] as? Bool == true, "MCP tolerates overlay layout whitespace in the live-voice label")
   for (state, message) in [("ready", "Живые голоса"), ("error", "Живые голоса"), ("success", "Перевод"), ("loading", "Подождите") ] {
    overlay["status"] = state; overlay["message"] = message
-   let unknownStatus = try await activationModel.videoTranslation() as! [String: Any]
+   let unknownStatus = try await activationModel.videoTranslation()
    check(unknownStatus["liveVoice"] is NSNull && unknownStatus["status"] as? String == state, "MCP reports unknown voice mode for \(state)/\(message) instead of a false ordinary-voice claim")
   }
   overlay = ["message": "Перевод займёт около минуты", "status": "error", "loading": "true"]
-  let processing = try await activationModel.videoTranslation() as! [String: Any]
+  let processing = try await activationModel.videoTranslation()
   check(processing["phase"] as? String == "processing" && processing["status"] as? String == "error" &&
         processing["loading"] as? String == "true" && processing["liveVoice"] is NSNull,
         "MCP treats the observed Rutube countdown as processing and preserves the raw overlay fields")
   overlay["loading"] = "false"
-  let failed = try await activationModel.videoTranslation() as! [String: Any]
+  let failed = try await activationModel.videoTranslation()
   check(failed["phase"] as? String == "failed", "MCP reports a settled overlay error as a failure")
   overlay = ["message": "Живые голоса", "status": "success", "loading": "true"]
-  let replacing = try await activationModel.videoTranslation() as! [String: Any]
+  let replacing = try await activationModel.videoTranslation()
   check(replacing["phase"] as? String == "processing" && replacing["liveVoice"] is NSNull,
         "MCP does not confirm a previous success label while the overlay is processing")
   let replyWithOverlay = TestEngine.protocolCall
@@ -212,7 +229,7 @@ import AppKit
     replyWithOverlay?(id, number, method, params)
    }
    if phase == "committed" {
-    let result = try await activationModel.videoTranslation() as! [String: Any]
+    let result = try await activationModel.videoTranslation()
     check(result["phase"] as? String == "processing", "finishing the same document does not cancel video translation")
    } else {
     var cancelled = false

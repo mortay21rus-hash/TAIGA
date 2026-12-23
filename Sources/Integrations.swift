@@ -191,7 +191,7 @@ extension BrowserModel {
  }
  func showVideoTranslation() { Task { do { _ = try await videoTranslation("menu") } catch { status = error.localizedDescription } } }
  func chooseExtension() {
-  let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.message = "Выбери папку расширения с manifest.json"
+  let panel = NSOpenPanel(); panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.message = BrowserUI.string("Выбери папку расширения с manifest.json")
   panel.begin { [weak self] response in guard let self, response == .OK, let url = panel.url else { return }; Task { await self.installExtension(url) } }
  }
  func installExtension(_ folder: URL) async {
@@ -208,9 +208,9 @@ extension BrowserModel {
    } else { status = "Расширение добавлено. Перезапусти TAIGA для загрузки." }
   } catch { status = "Расширение: \(error.localizedDescription)" }
  }
- func importExtensions() async {
+ func importExtensions(from source: URL) async {
   do {
-   guard !isTransitioning, !closing, !historyImportBusy, !extensionPackageBusy, !extensionsLoading,
+   guard source.isFileURL, !AppConfiguration.isPrivate, !isTransitioning, !closing, !historyImportBusy, !extensionPackageBusy, !extensionsLoading,
          !engine.usesPersistentExtensions || extensionsReady
    else { throw BrowserFailure(message: "Дождись готовности профиля и завершения текущей операции") }
    extensionsLoading = true
@@ -218,7 +218,6 @@ extension BrowserModel {
     extensionsLoading = false
     if let operation = deferredCloseOperation { deferredCloseOperation = nil; requestTransition(operation) }
    }
-   let yandex = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Yandex/YandexBrowser/Default")
    let destination = directory.appendingPathComponent("Extensions", isDirectory: true)
    let registry = directory.appendingPathComponent("extensions.json")
    status = "Перенос расширений…"
@@ -226,7 +225,7 @@ extension BrowserModel {
     let sources: [String]
     do { sources = try JSONDecoder().decode([String].self, from: Data(contentsOf: registry)) }
     catch let error as CocoaError where error.code == .fileReadNoSuchFile { sources = [] }
-    let result = try YandexExtensionImport.stage(profile: yandex, destination: destination, sources: sources)
+    let result = try ProfileExtensionImport.stage(profile: source, destination: destination, sources: sources)
     if result.sources != sources {
      try writePrivateProfileData(JSONEncoder().encode(result.sources), to: registry)
     }

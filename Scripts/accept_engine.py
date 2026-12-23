@@ -152,6 +152,14 @@ def acceptance(sdk, app_path):
                                    *app_option, str(app.path), *arguments],
                                   check=True, text=True, stdout=subprocess.PIPE if output else sys.stderr)
 
+        site_privacy = None
+        if manifest['features'].get('sitePrivacy'):
+            site_privacy = json.loads(run_test('check_site_privacy.py', output=True).stdout)
+            if (site_privacy.get('build') != app.build
+                    or site_privacy.get('frameworkSHA256') != manifest['frameworkSHA256']
+                    or site_privacy.get('passed') is not True):
+                raise RuntimeError('Incomplete native site privacy acceptance')
+
         google_privacy = None
         if manifest['features'].get('googleServicePrivacy'):
             settings = json.loads(run_test('check_google_service_privacy.py', output=True).stdout)
@@ -344,6 +352,8 @@ def acceptance(sdk, app_path):
         if session_cookies is not None:
             evidence['sessionCookies'] = True
             evidence['primarySessionCookies'] = True
+        if site_privacy is not None:
+            evidence['sitePrivacy'] = True
         if google_privacy is not None:
             evidence['googleServicePrivacy'] = True
         accepted = dict(manifest, verified=True, nativePlaybackVerified=True, nativeAcceptance=evidence)
@@ -355,7 +365,7 @@ def acceptance(sdk, app_path):
                     retainedMemory=retained, singleEntryRetainedMemory=single_entry, allFrameMemory=all_frames, backgroundMCPWake=background_mcp,
                     sessionStorage=session_storage, primarySessionStorage=primary_storage, sessionCookies=session_cookies,
                     primarySessionCookies=primary_cookies, freezeLifecycle=freeze_lifecycle,
-                    backgroundDocuments=background_documents, googleServicePrivacy=google_privacy,
+                    backgroundDocuments=background_documents, googleServicePrivacy=google_privacy, sitePrivacy=site_privacy,
                     evidence=evidence)
 
 

@@ -201,7 +201,7 @@ extension BrowserModel {
  private func time(_ seconds: Double) -> String { let value = Int(min(max(0, seconds), 999_999_999)); return String(format: "%d:%02d", value / 60, value % 60) }
  var body: some View {
   VStack(spacing: 0) {
-   HStack { Text("Аудио и видео").font(.title3.weight(.semibold)); Spacer(); Button { model.mediaPopoverOpen = false } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain).accessibilityLabel("Закрыть панель воспроизведения") }.padding(16)
+   HStack { PanelHeading(title: "Аудио и видео", symbol: "play.rectangle.fill", color: .pink, compact: true); Spacer(); Button { model.mediaPopoverOpen = false } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain).accessibilityLabel("Закрыть панель воспроизведения") }.padding(16)
    Divider()
    ScrollView {
     LazyVStack(spacing: 12) {
@@ -242,10 +242,10 @@ extension BrowserModel {
         Button { perform(item.paused || item.ended ? "play" : "pause", item: item) } label: { Image(systemName: item.paused || item.ended ? "play.fill" : "pause.fill").frame(width: 28) }.help(item.paused ? "Продолжить" : "Пауза").accessibilityLabel(item.paused ? "Продолжить" : "Пауза")
         Button { perform("seek", item: item, value: 10) } label: { Image(systemName: "goforward.10") }.disabled(!item.canSeek).help("Вперёд на 10 секунд").accessibilityLabel("Вперёд на 10 секунд")
         Spacer()
-        Menu { ForEach([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2], id: \.self) { rate in Button("\(rate.formatted())×") { perform("rate", item: item, value: rate) } } } label: { Text("\(item.rate.formatted())×").font(.caption) }.menuStyle(.borderlessButton).fixedSize()
+        SpringMenu(width: 106) { closeMenu in ForEach([0.5, 0.75, 1, 1.25, 1.5, 1.75, 2], id: \.self) { rate in Button("\(rate.formatted())×") { closeMenu(); perform("rate", item: item, value: rate) } } } label: { Text("\(item.rate.formatted())×").font(.caption) }.fixedSize()
         Button { perform("mute", item: item, value: !(item.muted || item.tabMuted)) } label: { Image(systemName: item.muted || item.tabMuted ? "speaker.slash" : "speaker.wave.2") }.help(item.muted || item.tabMuted ? "Включить звук" : "Выключить звук").accessibilityLabel(item.muted || item.tabMuted ? "Включить звук" : "Выключить звук")
        }.buttonStyle(.borderless).disabled(busy)
-      }.padding(12).background(.primary.opacity(0.045), in: .rect(cornerRadius: 10))
+      }.padding(12).panelSurface(radius: 16)
      }
      if items.isEmpty { ContentUnavailableView("Нет воспроизведения", systemImage: "play.rectangle", description: Text("Запусти аудио или видео на странице.")) }
     }.padding(12)
@@ -256,8 +256,8 @@ extension BrowserModel {
     Button("Обновить") { Task { await refresh() } }.disabled(busy)
     Spacer()
     Button("Заглушить все вкладки") { for tab in model.tabs where tab.live && !tab.muted { model.toggleTabSound(tab.id) } }.disabled(model.tabs.allSatisfy { !$0.live || $0.muted })
-   }.padding(12)
-  }.frame(width: 400).background(.regularMaterial)
+   }.buttonStyle(.glass).padding(12)
+  }.frame(width: 410).panelBackground()
    .task(id: model.profile) { repeat { if !busy { await refresh() }; do { try await Task.sleep(for: .seconds(2)) } catch { break } } while !Task.isCancelled }
    .onExitCommand { model.mediaPopoverOpen = false }
  }

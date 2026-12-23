@@ -1,4 +1,4 @@
-"""Check when the address panel appears and how it responds to clicks."""
+"""Exercise the address panel on the laptop, using TAIGA_TEST_START_INPUT=1."""
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,60 +11,6 @@ from time import monotonic, sleep
 
 from check_webrtc import native_test_profile, wait_for
 from update_platform import executable_owners, inspect_app
-
-
-INPUT = r"""
-import AppKit
-import CoreGraphics
-import ApplicationServices
-
-let pid = Int32(CommandLine.arguments[1])!
-guard NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "app.taiga.browser.dev",
-      CGPreflightPostEventAccess() else { exit(2) }
-guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { exit(4) }
-let action = CommandLine.arguments[2]
-if action == "edit" {
-    func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        return AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success ? value : nil
-    }
-    let app = AXUIElementCreateApplication(pid)
-    guard let focus = attribute(app, kAXFocusedUIElementAttribute), CFGetTypeID(focus) == AXUIElementGetTypeID() else { exit(6) }
-    let element = focus as! AXUIElement
-    guard attribute(element, kAXRoleAttribute) as? String == kAXTextFieldRole else { exit(6) }
-    let result = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, CommandLine.arguments[3] as CFString)
-    guard result == .success else { print("Address field AX result \(result.rawValue)"); exit(7) }
-} else if action == "click" {
-    let number = CGWindowID(CommandLine.arguments[3])!
-    guard let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, number) as? [[String: Any]],
-          let window = windows.first,
-          window[kCGWindowOwnerPID as String] as? Int32 == pid,
-          let bounds = window[kCGWindowBounds as String] as? NSDictionary,
-          let rect = CGRect(dictionaryRepresentation: bounds) else { exit(3) }
-    let y = CommandLine.arguments.count > 4 ? rect.minY + Double(CommandLine.arguments[4])! : rect.maxY - 100
-    let onScreen = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    func belongsToFixture(_ point: CGPoint) -> Bool {
-        let front = onScreen.first { row in
-            guard let layer = row[kCGWindowLayer as String] as? Int, (0...NSWindow.Level.modalPanel.rawValue).contains(layer),
-                  (row[kCGWindowAlpha as String] as? Double ?? 0) > 0,
-                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let window = CGRect(dictionaryRepresentation: bounds) else { return false }
-            return window.contains(point)
-        }
-        return front?[kCGWindowOwnerPID as String] as? Int32 == pid
-    }
-    let points = [0.44, 0.37, 0.3, 0.52, 0.23, 0.62].map { CGPoint(x: rect.minX + rect.width * $0, y: y) }
-    guard let point = points.first(where: belongsToFixture) else {
-        print("A separate application covers the Development click area")
-        exit(5)
-    }
-    for type in [CGEventType.leftMouseDown, .leftMouseUp] {
-        let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)!
-        event.setIntegerValueField(.mouseEventClickState, value: 1)
-        event.post(tap: .cghidEventTap)
-    }
-}
-"""
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -82,17 +28,23 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 def exercise(app, probe, url):
-    with native_test_profile(app.path, foreground=True) as (command, _):
+    x, y, width, height = map(float, subprocess.check_output([probe, 'screen']).split())
+    assert width >= 1100 and height >= 740
+    frame = dict(x=int(x + (width - 1100) / 2), y=int(y + (height - 740) / 2), width=1100, height=740)
+    with native_test_profile(app.path, initial_frame=frame) as (command, _):
         pid, = executable_owners(app)
 
         def geometry():
             return command('geometry', {'diagnostics': True})
 
-        def send(action, *args):
-            if action == 'click' or not geometry()['appActive']:
-                command('window', {'focus': True})
-            subprocess.run([str(probe), str(pid), action, *map(str, args)], check=True, timeout=4)
+        def edit(text):
+            main = next(w for w in geometry()['nativeWindows'] if w['main'])
+            subprocess.run([probe, str(pid), str(main['number']), 'edit-address', text], check=True, timeout=4)
             sleep(.08)
+
+        def click(px, py):
+            command('test_start_input', dict(x=px, y=py, click=True))
+            sleep(.15)
 
         def popup():
             return next((row for row in geometry()['nativeWindows']
@@ -106,17 +58,19 @@ def exercise(app, probe, url):
             return next(row['id'] for row in command('tabs', {}) if row['active'])
 
         def click_browser(offset=None):
-            state = geometry()
-            number = next(row['number'] for row in state['nativeWindows'] if row['main'])
-            if offset is None:
-                send('click', number)
-            else:
-                send('click', number, offset)
+            window = geometry()['window']
+            click(window['width'] * .44, window['height'] - 100 if offset is None else offset)
 
         def type_matching_query():
             for _ in range(3):
                 click_browser(geometry()['chromeHeight'] - 22)
-                send('edit', '1')
+                try:
+                    edit('1')
+                except subprocess.CalledProcessError as error:
+                    if error.returncode != 6:
+                        raise
+                    sleep(.15)
+                    continue
                 deadline = monotonic() + 1
                 while monotonic() < deadline:
                     if popup():
@@ -131,13 +85,22 @@ def exercise(app, probe, url):
                 command('window', {'focus': True})
             return opened
 
-        command('window', {'x': 16, 'y': 46, 'width': 1100, 'height': 740, 'focus': True})
         tab = command('open', {'url': url})['id']
         wait_for(lambda: command('evaluate', {'tab': tab, 'expression': 'document.title'}) == 'Address picker fixture 1')
         open_new_tab()
         checks = {'newTabShowsNoPopup': hidden_after_history()}
         type_matching_query()
-        send('edit', '')
+        g = geometry()
+        number = popup()['number']
+        checks['suggestionsSpring'] = g['reduceMotion'] or any(p['number'] == number for p in g['panelSprings'])
+        sleep(.8)
+        edit('Address picker')
+        sleep(.22)
+        checks['resultsUpdateInPlace'] = popup()['number'] == number and not geometry()['panelSprings']
+        edit('')
+        checks['suggestionsReturn'] = g['reduceMotion'] or any(
+            row['passThrough'] and not row['live'] and .03 < row['scale'] < 1
+            for row in geometry()['panelReturns'])
         checks['clearingQueryDismisses'] = hidden_after_history()
 
         command('activate', {'tab': tab})
@@ -152,10 +115,13 @@ def exercise(app, probe, url):
 
         open_new_tab()
         type_matching_query()
-        send('edit', ' ')
+        edit(' ')
         checks['whitespaceDismisses'] = hidden_after_history()
         type_matching_query()
-        send('click', popup()['number'], 20)
+        row = popup()['frame']
+        parent = geometry()['window']
+        click(row['x'] - parent['x'] + row['width'] * .44,
+              parent['y'] + parent['height'] - row['y'] - row['height'] + 20)
         checks['clickingSuggestionSwitchesToOpenTab'] = hidden_after_history() and selected() == tab
         return {'build': command('status', {})['build'], **checks}
 
@@ -165,9 +131,8 @@ if __name__ == '__main__':
     parser.add_argument('app', type=Path)
     args = parser.parse_args()
     with TemporaryDirectory(prefix='taiga-address-input-') as directory:
-        source = Path(directory) / 'Input.swift'
-        source.write_text(INPUT)
-        probe = source.with_suffix('')
+        source = Path(__file__).parent / 'fixtures/StartInteraction.swift'
+        probe = Path(directory) / 'probe'
         subprocess.run(['xcrun', 'swiftc', str(source), '-o', str(probe)], check=True)
         with ThreadingHTTPServer(('127.0.0.1', 0), Fixture) as server:
             Thread(target=server.serve_forever, daemon=True).start()
